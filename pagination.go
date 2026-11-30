@@ -21,7 +21,9 @@ type Paginator func(ctx context.Context, client *Client, path string, mods ...fu
 // longest matching prefix wins. The empty prefix matches every path and sets
 // the default.
 var pathPaginators = map[string]Paginator{
+	"/admin/v2/":                                         ListNoPagination,
 	"/policies/v2/":                                      OffsetLimitListPagination,
+	"/policies/v2/geolocations":                          KeyedNoPagination,
 	"/policies/v2/objects/":                              OffsetLimitKeyedPagination,
 	"/policies/v2/privateResourceGroups":                 OffsetLimitKeyedPagination,
 	"/policies/v2/doNotDecryptLists":                     PageLimitListPagination,
@@ -115,8 +117,9 @@ func (m *arrayMerger) result(last Res) Res {
 // of maxItems items with the offset and limit query parameters, and merges
 // their items into a single plain array. A response without "count" or "limit"
 // is not paginated: it is returned as is when it is a plain array, otherwise
-// its detected items array is returned. When no items array is found, an
-// error is returned.
+// its detected items array is returned. A "count" of 0 yields an empty array,
+// even when the items field is null or missing. When no items array is found
+// otherwise, an error is returned.
 func OffsetLimitKeyedPagination(ctx context.Context, client *Client, path string, mods ...func(*Req)) (Res, error) {
 	// Maximum number of items retrieved in a single page request
 	const maxItems = 100
@@ -160,11 +163,16 @@ func OffsetLimitKeyedPagination(ctx context.Context, client *Client, path string
 				return raw, fmt.Errorf("response is not an array and has no items array in any of %q fields", itemKeys)
 			}
 
+			count, limit = countRes.Int(), limitRes.Int()
+
+			// An empty collection may carry a null items field
+			if count == 0 {
+				return merged.result(raw), nil
+			}
+
 			if key == "" {
 				return raw, fmt.Errorf("no items array found in any of %q fields", itemKeys)
 			}
-
-			count, limit = countRes.Int(), limitRes.Int()
 		}
 
 		items := raw.Get(key)
