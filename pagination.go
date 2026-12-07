@@ -41,6 +41,7 @@ var pathPaginators = map[string]Paginator{
 	"/deployments/v2/sites":                              PageLimitListPagination,
 	"/deployments/v2/networks":                           PageLimitListPagination,
 	"/deployments/v2/ztna/":                              CursorLimitKeyedPagination,
+	"/deployments/v2/regions":                            KeyedNoPagination,
 	"/reports/v2/categories":                             KeyedNoPagination,
 	"":                                                   OffsetLimitKeyedPagination,
 }
@@ -60,7 +61,7 @@ func pathPaginator(path string) Paginator {
 
 // itemKeys lists the top-level fields that may carry the items in keyed
 // paginator responses, in detection order.
-var itemKeys = []string{"results", "data", "items"}
+var itemKeys = []string{"results", "data", "items", "regions"}
 
 // itemsKey returns the first of itemKeys holding an array in res, or "" if
 // none does.
