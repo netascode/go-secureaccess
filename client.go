@@ -405,16 +405,10 @@ func (client *Client) Get(ctx context.Context, path string, mods ...func(*Req)) 
 	return client.get(ctx, path, mods...)
 }
 
-// GetAll makes paginated GET requests and returns all items as a single plain
-// JSON array, using the Paginator registered for the path prefix, see
-// pathPaginator. An empty collection returns []. An error is returned when the
-// items cannot be found in the response.
-func (client *Client) GetAll(ctx context.Context, path string, mods ...func(*Req)) (Res, error) {
-	return client.GetAllWithPaginator(ctx, path, pathPaginator(path), mods...)
-}
-
-// GetAllWithPaginator is like GetAll, but uses the given Paginator instead of
-// the one registered for the path prefix. A nil Paginator disables pagination:
+// GetAllWithPaginator makes GET requests with the given Paginator, built by one
+// of the New*Pagination constructors, and returns all items as a single plain
+// JSON array. An empty collection returns []. An error is returned when the
+// items cannot be found in the response. A nil Paginator disables pagination:
 // a single request is made and its response must be a plain array, otherwise
 // an error is returned.
 func (client *Client) GetAllWithPaginator(ctx context.Context, path string, paginate Paginator, mods ...func(*Req)) (Res, error) {
@@ -423,9 +417,7 @@ func (client *Client) GetAllWithPaginator(ctx context.Context, path string, pagi
 	}
 	defer client.gate.leaveRead()
 
-	// Track all page requests under a single ID. This is done here rather than
-	// in GetAll, so that callers using GetAllWithPaginator directly, and GetAll
-	// which delegates here, both get a shared ID. Prepending builds a new slice,
+	// Track all page requests under a single ID. Prepending builds a new slice,
 	// so the caller's mods are never modified, and a RequestID passed by the
 	// caller comes later and wins.
 	mods = append([]func(*Req){RequestID(generateRequestID(8))}, mods...)

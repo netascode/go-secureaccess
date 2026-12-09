@@ -24,7 +24,7 @@ func TestOffsetLimitKeyedPaginationEmpty(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 
-			res, err := OffsetLimitKeyedPagination(context.Background(), newTestClient(t, srv.URL), "/policies/v2/objects/x")
+			res, err := NewOffsetLimitKeyedPagination()(context.Background(), newTestClient(t, srv.URL), "/policies/v2/objects/x")
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}

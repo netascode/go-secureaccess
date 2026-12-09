@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+
+	"golang.org/x/time/rate"
 )
 
 // newTestServer starts a server that authenticates every token request and
@@ -45,6 +47,8 @@ func newTestClient(t *testing.T, url string) *Client {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Test servers are local, pacing requests only slows the tests down
+	client.limiter = rate.NewLimiter(rate.Inf, 1)
 	return client
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"strings"
 
 	"github.com/tidwall/gjson"
 )
@@ -17,55 +16,84 @@ import (
 // requested. All pages share the request ID set by Client.GetAllWithPaginator.
 type Paginator func(ctx context.Context, client *Client, path string, mods ...func(*Req)) (Res, error)
 
-// pathPaginators maps API path prefixes to the Paginator used for them. The
-// longest matching prefix wins. The empty prefix matches every path and sets
-// the default.
-var pathPaginators = map[string]Paginator{
-	"/admin/v2/":                                         ListNoPagination,
-	"/policies/v2/":                                      OffsetLimitListPagination,
-	"/policies/v2/geolocations":                          KeyedNoPagination,
-	"/policies/v2/objects/":                              OffsetLimitKeyedPagination,
-	"/policies/v2/privateResourceGroups":                 OffsetLimitKeyedPagination,
-	"/policies/v2/doNotDecryptLists":                     PageLimitListPagination,
-	"/policies/v2/destinationlists":                      PageLimitKeyedPagination,
-	"/policies/v2/applicationCategories":                 PageLimitMapPagination,
-	"/policies/v2/applicationCategories?optionalFields=": PageLimitListPagination,
-	"/policies/v2/landerSettings":                        ListNoPagination,
-	"/policies/v2/enterpriseApplications":                ListNoPagination,
-	"/policies/v2/threatCategories":                      ListNoPagination,
-	"/policies/v2/dlp/custom/dataIdentifiers":            OffsetLikePageLimitListPagination,
-	"/policies/v2/dlp/builtIn/dataIdentifiers":           OffsetLikePageLimitListPagination,
-	"/policies/v2/dlp/builtIn/classifications":           ListNoPagination,
-	"/policies/v2/dlp/custom/classifications":            ListNoPagination,
-	"/policies/v2/dlp/aiGuardrails/dataIdentifiers":      ListNoPagination,
-	"/deployments/v2/sites":                              PageLimitListPagination,
-	"/deployments/v2/networks":                           PageLimitListPagination,
-	"/deployments/v2/ztna/":                              CursorLimitKeyedPagination,
-	"/deployments/v2/regions":                            KeyedNoPagination,
-	"/reports/v2/categories":                             KeyedNoPagination,
-	"":                                                   OffsetLimitKeyedPagination,
-}
-
-// pathPaginator returns the Paginator registered for the longest prefix of
-// path in pathPaginators.
-func pathPaginator(path string) Paginator {
-	var paginate Paginator
-	matched := -1
-	for prefix, p := range pathPaginators {
-		if strings.HasPrefix(path, prefix) && len(prefix) > matched {
-			paginate, matched = p, len(prefix)
-		}
-	}
-	return paginate
-}
-
 // itemKeys lists the top-level fields that may carry the items in keyed
 // paginator responses, in detection order.
 var itemKeys = []string{"results", "data", "items", "regions"}
 
-// itemsKey returns the first of itemKeys holding an array in res, or "" if
-// none does.
-func itemsKey(res Res) string {
+// totalKeys lists the fields that may carry the total number of items in keyed
+// paginator responses, in detection order.
+var totalKeys = []string{"count", "total", "meta.total"}
+
+// PaginatorOption configures a Paginator built by one of the New*Pagination
+// constructors. Each constructor lists the options it uses, other options are
+// ignored. A nil option or an invalid value makes the constructor panic.
+// Paginators are meant to be built once, e.g. in package-level variables, so
+// that an invalid option is reported when the program starts.
+type PaginatorOption func(*paginatorConfig) error
+
+// paginatorConfig holds the settings of a Paginator.
+type paginatorConfig struct {
+	// itemsPath is the GJSON path of the items array in keyed responses. Empty
+	// means the field is detected from itemKeys.
+	itemsPath string
+	// totalPath is the GJSON path of the field representing total number of items in keyed
+	// responses. Empty means the field is detected from totalKeys.
+	totalPath string
+	// limit is the number of items requested per page.
+	limit int
+}
+
+// WithItemsPath sets the GJSON path of the items array in keyed responses,
+// e.g. "fileTypes" or "data.applications". Without it, the items are read
+// from the first of the known top-level fields ("results", "data", "items",
+// "regions") holding an array. Keys containing GJSON special characters (".",
+// "*", "?") must be escaped with "\". Used by the keyed paginators.
+func WithItemsPath(path string) PaginatorOption {
+	return func(c *paginatorConfig) error {
+		if path == "" {
+			return fmt.Errorf("WithItemsPath: empty path")
+		}
+		c.itemsPath = path
+		return nil
+	}
+}
+
+// WithTotalPath sets the GJSON path of the total number of items in keyed
+// responses, e.g. "total" or "meta.total". Without it, the total is read from
+// the first of the known fields ("count", "total", "meta.total") present in
+// the first page. Keys containing GJSON special characters (".", "*", "?")
+// must be escaped with "\". Used by NewOffsetLimitKeyedPagination and
+// NewPageLimitKeyedPagination.
+func WithTotalPath(path string) PaginatorOption {
+	return func(c *paginatorConfig) error {
+		if path == "" {
+			return fmt.Errorf("WithTotalPath: empty path")
+		}
+		c.totalPath = path
+		return nil
+	}
+}
+
+// WithLimit sets the number of items requested per page. It must not exceed
+// the maximum page size of the endpoint: paginators ending at a short page
+// would stop after the first page, and offset-based paginators would skip
+// items, both without an error. Used by all paginators making paged requests.
+func WithLimit(limit int) PaginatorOption {
+	return func(c *paginatorConfig) error {
+		if limit <= 0 {
+			return fmt.Errorf("WithLimit: limit must be positive, got %d", limit)
+		}
+		c.limit = limit
+		return nil
+	}
+}
+
+// findItemsKey returns the configured items path, or the first of itemKeys
+// holding an array in res, or "" if none does.
+func (c paginatorConfig) findItemsKey(res Res) string {
+	if c.itemsPath != "" {
+		return c.itemsPath
+	}
 	for _, k := range itemKeys {
 		if res.Get(k).IsArray() {
 			return k
@@ -74,56 +102,116 @@ func itemsKey(res Res) string {
 	return ""
 }
 
-// arrayMerger merges items from several pages into a single JSON array. The
-// zero value is an empty merger ready to use.
-type arrayMerger struct {
-	sb strings.Builder
-	n  int
-}
-
-// add appends a single item.
-func (m *arrayMerger) add(item gjson.Result) {
-	if m.n > 0 {
-		m.sb.WriteByte(',')
+// findTotalKey returns the configured total path, or the first of totalKeys
+// present in res, or "" if none is.
+func (c paginatorConfig) findTotalKey(res Res) string {
+	if c.totalPath != "" {
+		return c.totalPath
 	}
-	m.sb.WriteString(item.Raw)
-	m.n++
+	for _, k := range totalKeys {
+		if res.Get(k).Exists() {
+			return k
+		}
+	}
+	return ""
 }
 
-// addAll appends the elements of a JSON array, or the values of a JSON object
-// in response order, and returns how many were appended.
-func (m *arrayMerger) addAll(r gjson.Result) int {
-	n := 0
-	r.ForEach(func(_, item gjson.Result) bool {
-		m.add(item)
-		n++
-		return true
-	})
-	return n
+// noItemsError returns the error for a response without the items array.
+func (c paginatorConfig) noItemsError() error {
+	if c.itemsPath != "" {
+		return fmt.Errorf("no items array found in %q field", c.itemsPath)
+	}
+	return fmt.Errorf("no items array found in any of %q fields", itemKeys)
 }
 
-// result returns the merged items as a JSON array, with the HTTP status code
-// and request ID of last, the last page response.
-func (m *arrayMerger) result(last Res) Res {
-	return Res{
-		Result:     gjson.Parse("[" + m.sb.String() + "]"),
-		StatusCode: last.StatusCode,
-		RequestID:  last.RequestID,
+// paginatorStrategy is a pagination algorithm with its default settings.
+type paginatorStrategy struct {
+	name     string
+	defaults paginatorConfig
+	run      func(ctx context.Context, client *Client, path string, cfg paginatorConfig, mods ...func(*Req)) (Res, error)
+}
+
+// build returns a Paginator running the strategy with opts applied to its
+// defaults. It panics if an option is nil or invalid.
+func (s paginatorStrategy) build(opts []PaginatorOption) Paginator {
+	cfg := s.defaults
+	for i, opt := range opts {
+		if opt == nil {
+			panic(fmt.Sprintf("secureaccess: New%s: opts[%d] is nil", s.name, i))
+		}
+		if err := opt(&cfg); err != nil {
+			panic(fmt.Sprintf("secureaccess: New%s: %v", s.name, err))
+		}
+	}
+	return func(ctx context.Context, client *Client, path string, mods ...func(*Req)) (Res, error) {
+		return s.run(ctx, client, path, cfg, mods...)
 	}
 }
 
-// OffsetLimitKeyedPagination is a Paginator for responses carrying top-level
-// "count" and "limit" fields and the items in a top-level array, whose name is
-// detected on the first page from itemKeys. It requests pages
-// of maxItems items with the offset and limit query parameters, and merges
-// their items into a single plain array. A response without "count" or "limit"
-// is not paginated: it is returned as is when it is a plain array, otherwise
-// its detected items array is returned. A "count" of 0 yields an empty array,
-// even when the items field is null or missing. When no items array is found
-// otherwise, an error is returned.
-func OffsetLimitKeyedPagination(ctx context.Context, client *Client, path string, mods ...func(*Req)) (Res, error) {
-	// Maximum number of items retrieved in a single page request
-	const maxItems = 100
+var (
+	offsetLimitKeyed = paginatorStrategy{
+		name:     "OffsetLimitKeyedPagination",
+		defaults: paginatorConfig{limit: 100},
+		run:      offsetLimitKeyedRun,
+	}
+	offsetLimitList = paginatorStrategy{
+		name:     "OffsetLimitListPagination",
+		defaults: paginatorConfig{limit: 1000},
+		run:      offsetLimitListRun,
+	}
+	pageLimitKeyed = paginatorStrategy{
+		name:     "PageLimitKeyedPagination",
+		defaults: paginatorConfig{limit: 100},
+		run:      pageLimitKeyedRun,
+	}
+	pageLimitMap = paginatorStrategy{
+		name:     "PageLimitMapPagination",
+		defaults: paginatorConfig{limit: 100},
+		run:      pageLimitMapRun,
+	}
+	pageLimitList = paginatorStrategy{
+		name:     "PageLimitListPagination",
+		defaults: paginatorConfig{limit: 100},
+		run:      pageLimitListRun,
+	}
+	cursorLimitKeyed = paginatorStrategy{
+		name:     "CursorLimitKeyedPagination",
+		defaults: paginatorConfig{limit: 100},
+		run:      cursorLimitKeyedRun,
+	}
+	keyedNoPagination = paginatorStrategy{
+		name: "KeyedNoPagination",
+		run:  keyedNoPaginationRun,
+	}
+	listNoPagination = paginatorStrategy{
+		name: "ListNoPagination",
+		run:  listNoPaginationRun,
+	}
+	offsetLikePageLimitList = paginatorStrategy{
+		name:     "OffsetLikePageLimitListPagination",
+		defaults: paginatorConfig{limit: 100},
+		run:      offsetLikePageLimitListRun,
+	}
+)
+
+// NewOffsetLimitKeyedPagination returns a Paginator for responses carrying the
+// total number of items and a top-level "limit" field, and the items in a
+// top-level array. The items field is detected on the first page from itemKeys,
+// unless WithItemsPath is set, and the total from totalKeys ("count", "total"
+// or "meta.total"). It requests pages with the offset and limit query
+// parameters, and merges their items into a single plain array. A response
+// without a total or "limit" is not paginated: it is returned as is when it is
+// a plain array, otherwise its detected items array is returned. A total of 0
+// yields an empty array, even when the items field is null or missing. When no
+// items array is found otherwise, an error is returned. Options used:
+// WithItemsPath, WithTotalPath and WithLimit (default 100).
+// It panics if an option is nil or invalid.
+func NewOffsetLimitKeyedPagination(opts ...PaginatorOption) Paginator {
+	return offsetLimitKeyed.build(opts)
+}
+
+func offsetLimitKeyedRun(ctx context.Context, client *Client, path string, cfg paginatorConfig, mods ...func(*Req)) (Res, error) {
+	maxItems := cfg.limit
 
 	var merged arrayMerger
 	var last Res
@@ -147,10 +235,14 @@ func OffsetLimitKeyedPagination(ctx context.Context, client *Client, path string
 		// The first page tells where the items are and whether the response
 		// is paginated
 		if offset == 0 {
-			// Detect the field carrying the items
-			key = itemsKey(raw)
+			// Detect the fields carrying the items and the total
+			key = cfg.findItemsKey(raw)
+			countKey := cfg.findTotalKey(raw)
 
-			countRes := raw.Get("count")
+			var countRes gjson.Result
+			if countKey != "" {
+				countRes = raw.Get(countKey)
+			}
 			limitRes := raw.Get("limit")
 
 			// Pagination data not available, the response holds all items
@@ -158,10 +250,10 @@ func OffsetLimitKeyedPagination(ctx context.Context, client *Client, path string
 				if raw.IsArray() {
 					return raw, nil
 				}
-				if key != "" {
+				if key != "" && raw.Get(key).IsArray() {
 					return Res{Result: raw.Get(key), StatusCode: raw.StatusCode, RequestID: raw.RequestID}, nil
 				}
-				return raw, fmt.Errorf("response is not an array and has no items array in any of %q fields", itemKeys)
+				return raw, fmt.Errorf("%w and response is not an array", cfg.noItemsError())
 			}
 
 			count, limit = countRes.Int(), limitRes.Int()
@@ -171,8 +263,8 @@ func OffsetLimitKeyedPagination(ctx context.Context, client *Client, path string
 				return merged.result(raw), nil
 			}
 
-			if key == "" {
-				return raw, fmt.Errorf("no items array found in any of %q fields", itemKeys)
+			if key == "" || !raw.Get(key).IsArray() {
+				return raw, cfg.noItemsError()
 			}
 		}
 
@@ -205,14 +297,18 @@ func OffsetLimitKeyedPagination(ctx context.Context, client *Client, path string
 	return merged.result(last), nil
 }
 
-// OffsetLimitListPagination is a Paginator for responses that are a plain JSON
-// array of items, without any paging metadata. It requests pages of maxItems
-// items with the offset and limit query parameters until a page returns fewer
-// than maxItems items, and merges them into a single array. A non-array
-// response returns an error.
-func OffsetLimitListPagination(ctx context.Context, client *Client, path string, mods ...func(*Req)) (Res, error) {
-	// Maximum number of items retrieved in a single page request
-	const maxItems = 1000
+// NewOffsetLimitListPagination returns a Paginator for responses that are a
+// plain JSON array of items, without any paging metadata. It requests pages
+// with the offset and limit query parameters until a page returns fewer items
+// than the page size, and merges them into a single array. A non-array response
+// returns an error. Options used: WithLimit (default 1000).
+// It panics if an option is nil or invalid.
+func NewOffsetLimitListPagination(opts ...PaginatorOption) Paginator {
+	return offsetLimitList.build(opts)
+}
+
+func offsetLimitListRun(ctx context.Context, client *Client, path string, cfg paginatorConfig, mods ...func(*Req)) (Res, error) {
+	maxItems := cfg.limit
 
 	var merged arrayMerger
 	var last Res
@@ -249,20 +345,26 @@ func OffsetLimitListPagination(ctx context.Context, client *Client, path string,
 	return merged.result(last), nil
 }
 
-// PageLimitKeyedPagination is a Paginator for responses carrying the items in a
-// top-level array, whose name is detected on the first page from itemKeys,
-// and optionally the total number of items in "meta.total". It requests pages
-// of maxItems items with the page and limit query parameters, starting at page
-// 1, until a page returns fewer than maxItems items or the total is reached,
-// and merges their items into a single plain array. When no items array is
-// found, an error is returned.
-func PageLimitKeyedPagination(ctx context.Context, client *Client, path string, mods ...func(*Req)) (Res, error) {
-	// Maximum number of items retrieved in a single page request (max is 100)
-	const maxItems = 100
+// NewPageLimitKeyedPagination returns a Paginator for responses carrying the
+// items in a top-level array, whose name is detected on the first page from
+// itemKeys, unless WithItemsPath is set, and optionally the total number of
+// items, detected on the first page from totalKeys ("count", "total" or
+// "meta.total"). It requests pages with the page and limit query parameters,
+// starting at page 1, until a page returns fewer items than the page size or
+// the total is reached, and merges their items into a single plain array. When
+// no items array is found, an error is returned. Options used: WithItemsPath,
+// WithTotalPath and WithLimit (default 100).
+// It panics if an option is nil or invalid.
+func NewPageLimitKeyedPagination(opts ...PaginatorOption) Paginator {
+	return pageLimitKeyed.build(opts)
+}
+
+func pageLimitKeyedRun(ctx context.Context, client *Client, path string, cfg paginatorConfig, mods ...func(*Req)) (Res, error) {
+	maxItems := cfg.limit
 
 	var merged arrayMerger
 	var last Res
-	var key string
+	var key, totalField string
 	var collected int64
 	for page := 1; ; page++ {
 		// Get URL path with page and limit set
@@ -278,12 +380,13 @@ func PageLimitKeyedPagination(ctx context.Context, client *Client, path string, 
 		}
 		last = raw
 
-		// Detect the field carrying the items on the first page
+		// Detect the fields carrying the items and the total on the first page
 		if page == 1 {
-			key = itemsKey(raw)
-			if key == "" {
-				return raw, fmt.Errorf("no items array found in any of %q fields", itemKeys)
+			key = cfg.findItemsKey(raw)
+			if key == "" || !raw.Get(key).IsArray() {
+				return raw, cfg.noItemsError()
 			}
+			totalField = cfg.findTotalKey(raw)
 		}
 
 		items := raw.Get(key)
@@ -295,7 +398,10 @@ func PageLimitKeyedPagination(ctx context.Context, client *Client, path string, 
 		collected += int64(n)
 
 		// A short or empty page, or reaching the total, ends the collection
-		total := raw.Get("meta.total")
+		var total gjson.Result
+		if totalField != "" {
+			total = raw.Get(totalField)
+		}
 		if n < maxItems || (total.Exists() && collected >= total.Int()) {
 			break
 		}
@@ -306,15 +412,19 @@ func PageLimitKeyedPagination(ctx context.Context, client *Client, path string, 
 	return merged.result(last), nil
 }
 
-// PageLimitMapPagination is a Paginator for responses that are a JSON object
-// mapping item IDs to items, without any paging metadata. It requests pages of
-// maxItems items with the page and limit query parameters, starting at page 1,
-// until a page returns fewer than maxItems items or an empty object or array,
-// and merges the item values, in response order, into a single plain array.
-// Any other response returns an error.
-func PageLimitMapPagination(ctx context.Context, client *Client, path string, mods ...func(*Req)) (Res, error) {
-	// Maximum number of items retrieved in a single page request
-	const maxItems = 100
+// NewPageLimitMapPagination returns a Paginator for responses that are a JSON
+// object mapping item IDs to items, without any paging metadata. It requests
+// pages with the page and limit query parameters, starting at page 1, until a
+// page returns fewer items than the page size or an empty object or array, and
+// merges the item values, in response order, into a single plain array. Any
+// other response returns an error. Options used: WithLimit (default 100).
+// It panics if an option is nil or invalid.
+func NewPageLimitMapPagination(opts ...PaginatorOption) Paginator {
+	return pageLimitMap.build(opts)
+}
+
+func pageLimitMapRun(ctx context.Context, client *Client, path string, cfg paginatorConfig, mods ...func(*Req)) (Res, error) {
+	maxItems := cfg.limit
 
 	var merged arrayMerger
 	var last Res
@@ -353,14 +463,18 @@ func PageLimitMapPagination(ctx context.Context, client *Client, path string, mo
 	return merged.result(last), nil
 }
 
-// PageLimitListPagination is a Paginator for responses that are a plain JSON
-// array of items, without any paging metadata. It requests pages of maxItems
-// items with the page and limit query parameters, starting at page 1, until a
-// page returns fewer than maxItems items, and merges them into a single array.
-// A non-array response returns an error.
-func PageLimitListPagination(ctx context.Context, client *Client, path string, mods ...func(*Req)) (Res, error) {
-	// Maximum number of items retrieved in a single page request
-	const maxItems = 100
+// NewPageLimitListPagination returns a Paginator for responses that are a plain
+// JSON array of items, without any paging metadata. It requests pages with the
+// page and limit query parameters, starting at page 1, until a page returns
+// fewer items than the page size, and merges them into a single array. A
+// non-array response returns an error. Options used: WithLimit (default 100).
+// It panics if an option is nil or invalid.
+func NewPageLimitListPagination(opts ...PaginatorOption) Paginator {
+	return pageLimitList.build(opts)
+}
+
+func pageLimitListRun(ctx context.Context, client *Client, path string, cfg paginatorConfig, mods ...func(*Req)) (Res, error) {
+	maxItems := cfg.limit
 
 	var merged arrayMerger
 	var last Res
@@ -393,16 +507,21 @@ func PageLimitListPagination(ctx context.Context, client *Client, path string, m
 	return merged.result(last), nil
 }
 
-// CursorLimitKeyedPagination is a Paginator for responses carrying the items in
-// a top-level array, whose name is detected on the first page from itemKeys,
-// and the cursor of the next page in a top-level "cursor" field. It requests
-// pages of maxItems items with the cursor and limit query parameters, starting
-// without a cursor, until a response has no cursor or an empty one, and merges
-// their items into a single plain array. When no items array is found, or the
-// server returns the same cursor twice, an error is returned.
-func CursorLimitKeyedPagination(ctx context.Context, client *Client, path string, mods ...func(*Req)) (Res, error) {
-	// Maximum number of items retrieved in a single page request
-	const maxItems = 100
+// NewCursorLimitKeyedPagination returns a Paginator for responses carrying the
+// items in a top-level array, whose name is detected on the first page from
+// itemKeys, unless WithItemsPath is set, and the cursor of the next page in a
+// top-level "cursor" field. It requests pages with the cursor and limit query
+// parameters, starting without a cursor, until a response has no cursor or an
+// empty one, and merges their items into a single plain array. When no items
+// array is found, or the server returns the same cursor twice, an error is
+// returned. Options used: WithItemsPath and WithLimit (default 100).
+// It panics if an option is nil or invalid.
+func NewCursorLimitKeyedPagination(opts ...PaginatorOption) Paginator {
+	return cursorLimitKeyed.build(opts)
+}
+
+func cursorLimitKeyedRun(ctx context.Context, client *Client, path string, cfg paginatorConfig, mods ...func(*Req)) (Res, error) {
+	maxItems := cfg.limit
 
 	var merged arrayMerger
 	var last Res
@@ -425,9 +544,9 @@ func CursorLimitKeyedPagination(ctx context.Context, client *Client, path string
 
 		// Detect the field carrying the items on the first page
 		if page == 1 {
-			key = itemsKey(raw)
-			if key == "" {
-				return raw, fmt.Errorf("no items array found in any of %q fields", itemKeys)
+			key = cfg.findItemsKey(raw)
+			if key == "" || !raw.Get(key).IsArray() {
+				return raw, cfg.noItemsError()
 			}
 		}
 
@@ -456,36 +575,55 @@ func CursorLimitKeyedPagination(ctx context.Context, client *Client, path string
 	return merged.result(last), nil
 }
 
-// KeyedNoPagination is a Paginator that returns all items in a single request without any paging.
-func KeyedNoPagination(ctx context.Context, client *Client, path string, mods ...func(*Req)) (Res, error) {
+// NewKeyedNoPagination returns a Paginator that returns all items in a single
+// request without any paging. The items are read from a top-level array, whose
+// name is detected from itemKeys, unless WithItemsPath is set. Options used:
+// WithItemsPath.
+// It panics if an option is nil or invalid.
+func NewKeyedNoPagination(opts ...PaginatorOption) Paginator {
+	return keyedNoPagination.build(opts)
+}
+
+func keyedNoPaginationRun(ctx context.Context, client *Client, path string, cfg paginatorConfig, mods ...func(*Req)) (Res, error) {
 
 	// Execute query
 	raw, err := client.get(ctx, path, mods...)
 	if err != nil {
 		return raw, err
 	}
-	key := itemsKey(raw)
-	if key == "" {
-		return raw, fmt.Errorf("[DEBUG] [ReqID: %s] no items array found in any of %q fields", raw.RequestID, itemKeys)
+	key := cfg.findItemsKey(raw)
+	if key == "" || !raw.Get(key).IsArray() {
+		return raw, fmt.Errorf("[ReqID: %s] %w", raw.RequestID, cfg.noItemsError())
 	}
 	raw.Result = raw.Result.Get(key)
 	return raw, nil
 }
 
-// ListNoPagination is a Paginator that returns all items in a single request without any paging.
-func ListNoPagination(ctx context.Context, client *Client, path string, mods ...func(*Req)) (Res, error) {
+// NewListNoPagination returns a Paginator that returns all items in a single
+// request without any paging. It uses no options, and exists so that all
+// paginators can be built the same way.
+// It panics if an option is nil or invalid.
+func NewListNoPagination(opts ...PaginatorOption) Paginator {
+	return listNoPagination.build(opts)
+}
+
+func listNoPaginationRun(ctx context.Context, client *Client, path string, _ paginatorConfig, mods ...func(*Req)) (Res, error) {
 
 	// Execute query
 	return client.get(ctx, path, mods...)
 }
 
-// OffsetLikePageLimitListPagination is a Paginator that behaves like PageLimitListPagination,
-// but uses on offset parameter, where in fact this behaves like a page. Pages are
-// requested until an empty page is returned.
-func OffsetLikePageLimitListPagination(ctx context.Context, client *Client, path string, mods ...func(*Req)) (Res, error) {
+// NewOffsetLikePageLimitListPagination returns a Paginator that behaves like
+// NewPageLimitListPagination, but uses an offset parameter, where in fact this
+// behaves like a page. Pages are requested until an empty page is returned.
+// Options used: WithLimit (default 100).
+// It panics if an option is nil or invalid.
+func NewOffsetLikePageLimitListPagination(opts ...PaginatorOption) Paginator {
+	return offsetLikePageLimitList.build(opts)
+}
 
-	// Maximum number of items retrieved in a single page request
-	const maxItems = 100
+func offsetLikePageLimitListRun(ctx context.Context, client *Client, path string, cfg paginatorConfig, mods ...func(*Req)) (Res, error) {
+	maxItems := cfg.limit
 
 	var merged arrayMerger
 	var last Res
