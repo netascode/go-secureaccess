@@ -26,6 +26,7 @@ const (
 	DefaultBackoffMaxDelay      int     = 60
 	DefaultBackoffDelayFactor   float64 = 3
 	DefaultMaxAPICallsPerSecond int     = 5
+	DefaultMaxRateLimitRetries  int     = 10
 	// MaxRetryAfterDelay is the longest Retry-After the client waits for.
 	MaxRetryAfterDelay time.Duration = 5 * time.Minute
 )
@@ -50,6 +51,10 @@ type Client struct {
 
 	// MaxRetries is the maximum number of retries
 	MaxRetries int
+	// MaxRateLimitRetries is the maximum number of retries of a request
+	// rejected by rate limiting (429 with Retry-After). These retries do not
+	// count toward MaxRetries.
+	MaxRateLimitRetries int
 	// BackoffMinDelay is the minimum delay between two retries (in seconds)
 	BackoffMinDelay int
 	// BackoffMaxDelay is the maximum delay between two retries (in seconds)
@@ -70,8 +75,12 @@ type Client struct {
 	// gate makes sure that either readers or writers are active at a time.
 	gate *modeGate
 
-	// limiter paces all outgoing API requests except for Authentication requests.
+	// limiter paces outgoing API requests to routes whose per-second limit is
+	// not known yet. Authentication requests are not paced.
 	limiter *rate.Limiter
+
+	// routes holds the rate limit state of each API route.
+	routes *routeRegistry
 
 	// reports holds the Reports API prefix discovered by the first successful
 	// /reports request.
@@ -93,18 +102,20 @@ func NewClient(url, key, secret string, mods ...func(*Client)) (*Client, error) 
 	}
 
 	client := &Client{
-		HttpClient:         &httpClient,
-		url:                strings.TrimRight(url, "/"),
-		UserAgent:          "go-secureaccess netascode",
-		key:                key,
-		secret:             secret,
-		MaxRetries:         DefaultMaxRetries,
-		BackoffMinDelay:    DefaultBackoffMinDelay,
-		BackoffMaxDelay:    DefaultBackoffMaxDelay,
-		BackoffDelayFactor: DefaultBackoffDelayFactor,
-		limiter:            rate.NewLimiter(rate.Limit(DefaultMaxAPICallsPerSecond), 1),
-		gate:               newModeGate(),
-		reports:            &reportsPrefix{},
+		HttpClient:          &httpClient,
+		url:                 strings.TrimRight(url, "/"),
+		UserAgent:           "go-secureaccess netascode",
+		key:                 key,
+		secret:              secret,
+		MaxRetries:          DefaultMaxRetries,
+		MaxRateLimitRetries: DefaultMaxRateLimitRetries,
+		BackoffMinDelay:     DefaultBackoffMinDelay,
+		BackoffMaxDelay:     DefaultBackoffMaxDelay,
+		BackoffDelayFactor:  DefaultBackoffDelayFactor,
+		limiter:             rate.NewLimiter(rate.Limit(DefaultMaxAPICallsPerSecond), 1),
+		routes:              newRouteRegistry(),
+		gate:                newModeGate(),
+		reports:             &reportsPrefix{},
 	}
 
 	// Apply all modifiers to the client before performing cross-field validation.
@@ -166,6 +177,20 @@ func MaxRetries(x int) func(*Client) {
 			return
 		}
 		client.MaxRetries = x
+	}
+}
+
+// MaxRateLimitRetries modifies the maximum number of retries of a request
+// rejected by rate limiting (429 with Retry-After) from the default of 10.
+// A value of 0 disables these retries.
+func MaxRateLimitRetries(x int) func(*Client) {
+	return func(client *Client) {
+		if x < 0 {
+			client.configErrs = append(client.configErrs,
+				fmt.Errorf("MaxRateLimitRetries must be >= 0, got %d", x))
+			return
+		}
+		client.MaxRateLimitRetries = x
 	}
 }
 
@@ -291,11 +316,21 @@ func (client *Client) doWithRetries(ctx context.Context, req Req, body []byte) (
 	accessToken := client.AccessToken()
 	req.HttpReq.Header.Set("Authorization", "Bearer "+accessToken)
 
+	key := req.RateLimitKey
+	if key == "" {
+		key = routeKey(req.HttpReq.URL.Path)
+	}
+	bucket := client.routes.get(key)
+
 	var res Res
+	rateLimitRetries := 0
 
 	for attempts := 0; ; attempts++ {
-		httpRes, err := client.do(ctx, req, body)
+		httpRes, probe, err := client.do(ctx, req, body, bucket)
 		if err != nil {
+			if probe {
+				bucket.endProbe(0, nil)
+			}
 			if ok := client.backoff(ctx, attempts); !ok {
 				log.Printf("[ERROR] [ReqID: %s] HTTP Connection error occurred: %+v", req.RequestID, err)
 				log.Printf("[DEBUG] [ReqID: %s] Exit from Do method", req.RequestID)
@@ -304,6 +339,13 @@ func (client *Client) doWithRetries(ctx context.Context, req Req, body []byte) (
 				log.Printf("[ERROR] [ReqID: %s] HTTP Connection failed: %s, retries: %v", req.RequestID, err, attempts)
 				continue
 			}
+		}
+
+		// Update the route before reading the body, so requests waiting for
+		// this one are released (or held) as soon as possible.
+		bucket.observe(httpRes.StatusCode, httpRes.Header)
+		if probe {
+			bucket.endProbe(httpRes.StatusCode, httpRes.Header)
 		}
 
 		bodyBytes, err := io.ReadAll(httpRes.Body)
@@ -333,6 +375,24 @@ func (client *Client) doWithRetries(ctx context.Context, req Req, body []byte) (
 		if httpRes.StatusCode >= 200 && httpRes.StatusCode <= 299 {
 			log.Printf("[DEBUG] [ReqID: %s] Exit from Do method", req.RequestID)
 			break
+		}
+
+		// Rate limited: observe holds every request to this route until
+		// Retry-After, as retrying earlier only extends the block. These
+		// retries have their own budget and do not count toward MaxRetries.
+		if wait, ok := retryAfter(httpRes.Header); ok && httpRes.StatusCode == http.StatusTooManyRequests {
+			if wait > MaxRetryAfterDelay {
+				log.Printf("[ERROR] [ReqID: %s] HTTP Request failed: StatusCode %v, Retry-After %v exceeds maximum of %v", req.RequestID, httpRes.StatusCode, wait, MaxRetryAfterDelay)
+				return res, fmt.Errorf("HTTP Request failed: StatusCode %v, Retry-After %v exceeds maximum of %v", httpRes.StatusCode, wait, MaxRetryAfterDelay)
+			}
+			if rateLimitRetries >= client.MaxRateLimitRetries {
+				log.Printf("[ERROR] [ReqID: %s] HTTP Request failed: StatusCode %v, rate limit retries exhausted (%d)", req.RequestID, httpRes.StatusCode, rateLimitRetries)
+				return res, fmt.Errorf("HTTP Request failed: StatusCode %v, rate limit retries exhausted (%d)", httpRes.StatusCode, rateLimitRetries)
+			}
+			rateLimitRetries++
+			log.Printf("[WARNING] [ReqID: %s] HTTP Request rate limited: rate limit retries %v, holding route %s for %v (Retry-After: %q)", req.RequestID, rateLimitRetries, bucket.key, wait, httpRes.Header.Get("Retry-After"))
+			attempts-- // not a MaxRetries attempt
+			continue
 		}
 
 		// Check the retry budget only; each branch below does its own waiting.
@@ -379,9 +439,12 @@ func (client *Client) doWithRetries(ctx context.Context, req Req, body []byte) (
 	return res, nil
 }
 
-func (client *Client) do(ctx context.Context, req Req, body []byte) (*http.Response, error) {
-	if err := client.limiter.Wait(ctx); err != nil {
-		return nil, fmt.Errorf("rate limiter: %w", err)
+// do sends req once the route allows it. probe reports that it is the single
+// request sent after a hold; the caller must then call bucket.endProbe.
+func (client *Client) do(ctx context.Context, req Req, body []byte, bucket *routeBucket) (res *http.Response, probe bool, err error) {
+	probe, err = bucket.wait(ctx, client.limiter)
+	if err != nil {
+		return nil, false, fmt.Errorf("rate limiter: %w", err)
 	}
 
 	req.HttpReq.Body = io.NopCloser(bytes.NewReader(body))
@@ -391,7 +454,8 @@ func (client *Client) do(ctx context.Context, req Req, body []byte) (*http.Respo
 		log.Printf("[DEBUG] [ReqID: %s] HTTP Request: %s, %s", req.RequestID, req.HttpReq.Method, req.HttpReq.URL)
 	}
 
-	return client.HttpClient.Do(req.HttpReq)
+	res, err = client.HttpClient.Do(req.HttpReq)
+	return res, probe, err
 }
 
 // Get makes a GET request and returns a GJSON result.

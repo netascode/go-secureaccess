@@ -4,7 +4,6 @@
 
 ## Known gaps
 
-- Implemented fixed rate-limit of 5req/sec (need proper context-aware rate-limiter)
-- No tests implemented
+- Routes are rate limited separately; budgets shared by several routes (e.g. DLP rules, reports) are not modelled
+- Limited test coverage
 - Tune headers logging
-- Pagination gaps for certain endpoints
