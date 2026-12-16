@@ -125,6 +125,16 @@ func pageLimitKeyedAPI(items []map[string]int, key string) func(r *http.Request)
 	}
 }
 
+func pageSizeKeyedAPI(items []map[string]int) func(r *http.Request) any {
+	return func(r *http.Request) any {
+		page, size := queryInt(r, "page", 1), queryInt(r, "size", 0)
+		return map[string]any{
+			"data":       window(items, (page-1)*size, size),
+			"pagination": map[string]int{"currentPage": page, "totalItems": len(items), "totalPages": (len(items) + size - 1) / size},
+		}
+	}
+}
+
 func pageLimitMapAPI(items []map[string]int) func(r *http.Request) any {
 	return func(r *http.Request) any {
 		page, limit := queryInt(r, "page", 1), queryInt(r, "limit", 0)
@@ -181,6 +191,7 @@ func TestPaginatorDefaults(t *testing.T) {
 		{"OffsetLimitKeyed", NewOffsetLimitKeyedPagination(), offsetLimitKeyedAPI(items, "results"), 250, "/x/v2/things?a=b&limit=100&offset=0", 3},
 		{"OffsetLimitList", NewOffsetLimitListPagination(), offsetLimitListAPI(testItems(2500)), 2500, "/x/v2/things?a=b&limit=1000&offset=0", 3},
 		{"PageLimitKeyed", NewPageLimitKeyedPagination(), pageLimitKeyedAPI(items, "data"), 250, "/x/v2/things?a=b&limit=100&page=1", 3},
+		{"PageSizeKeyed", NewPageSizeKeyedPagination(), pageSizeKeyedAPI(items), 250, "/x/v2/things?a=b&page=1&size=100", 3},
 		{"PageLimitMap", NewPageLimitMapPagination(), pageLimitMapAPI(items), 250, "/x/v2/things?a=b&limit=100&page=1", 3},
 		{"PageLimitList", NewPageLimitListPagination(), pageLimitListAPI(items), 250, "/x/v2/things?a=b&limit=100&page=1", 3},
 		{"CursorLimitKeyed", NewCursorLimitKeyedPagination(), cursorLimitKeyedAPI(items, "items"), 250, "/x/v2/things?a=b&limit=100", 3},
@@ -230,6 +241,10 @@ func TestWithLimit(t *testing.T) {
 		{
 			"PageLimitKeyed", NewPageLimitKeyedPagination(WithLimit(2)), pageLimitKeyedAPI(items, "data"),
 			[]string{"/x?limit=2&page=1", "/x?limit=2&page=2", "/x?limit=2&page=3"},
+		},
+		{
+			"PageSizeKeyed", NewPageSizeKeyedPagination(WithLimit(2)), pageSizeKeyedAPI(items),
+			[]string{"/x?page=1&size=2", "/x?page=2&size=2", "/x?page=3&size=2"},
 		},
 		{
 			"PageLimitMap", NewPageLimitMapPagination(WithLimit(2)), pageLimitMapAPI(items),
@@ -315,6 +330,7 @@ func TestWithItemsPathMissing(t *testing.T) {
 		"KeyedNoPagination": NewKeyedNoPagination(WithItemsPath("fileTypes")),
 		"OffsetLimitKeyed":  NewOffsetLimitKeyedPagination(WithItemsPath("fileTypes")),
 		"PageLimitKeyed":    NewPageLimitKeyedPagination(WithItemsPath("fileTypes")),
+		"PageSizeKeyed":     NewPageSizeKeyedPagination(WithItemsPath("fileTypes")),
 		"CursorLimitKeyed":  NewCursorLimitKeyedPagination(WithItemsPath("fileTypes")),
 	}
 	for bodyName, body := range bodies {
@@ -341,6 +357,7 @@ func TestTotalEndsPaging(t *testing.T) {
 	}{
 		{"OffsetLimitKeyed count", NewOffsetLimitKeyedPagination(WithLimit(2)), offsetLimitKeyedAPI(items, "results")},
 		{"PageLimitKeyed meta.total", NewPageLimitKeyedPagination(WithLimit(2)), pageLimitKeyedAPI(items, "data")},
+		{"PageSizeKeyed pagination.totalItems", NewPageSizeKeyedPagination(WithLimit(2)), pageSizeKeyedAPI(items)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -455,6 +472,8 @@ func TestInvalidPaginatorOptions(t *testing.T) {
 			"secureaccess: NewCursorLimitKeyedPagination: WithItemsPath: empty path"},
 		{"empty total path", func() Paginator { return NewOffsetLimitKeyedPagination(WithTotalPath("")) },
 			"secureaccess: NewOffsetLimitKeyedPagination: WithTotalPath: empty path"},
+		{"empty items path, PageSizeKeyed", func() Paginator { return NewPageSizeKeyedPagination(WithItemsPath("")) },
+			"secureaccess: NewPageSizeKeyedPagination: WithItemsPath: empty path"},
 		{"nil option", func() Paginator { return NewPageLimitKeyedPagination(WithLimit(2), nil) },
 			"secureaccess: NewPageLimitKeyedPagination: opts[1] is nil"},
 	}
@@ -526,5 +545,64 @@ func TestPaginatorOptionsIndependent(t *testing.T) {
 	want := []string{"/x?limit=2&page=1", "/x?limit=2&page=2", "/x?limit=2&page=3", "/x?limit=100&page=1"}
 	if !equalPaths(got, want) {
 		t.Errorf("requests differ:\n got %v\nwant %v", got, want)
+	}
+}
+
+// TestPageSizeKeyedPaginationEmpty checks an empty collection: a single
+// request returning an empty array.
+func TestPageSizeKeyedPaginationEmpty(t *testing.T) {
+	client, uris := fakeAPI(t, constAPI(map[string]any{
+		"data":       []any{},
+		"pagination": map[string]int{"currentPage": 1, "totalItems": 0, "totalPages": 0},
+	}))
+	res, err := NewPageSizeKeyedPagination()(context.Background(), client, "/admin/v2/cloudApplicationInstances/10625/resources?skipExtractUserId=true&resourceType=CONTAINER")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Raw != "[]" {
+		t.Errorf("want [], got %s", res.Raw)
+	}
+	want := []string{"/admin/v2/cloudApplicationInstances/10625/resources?page=1&resourceType=CONTAINER&size=100&skipExtractUserId=true"}
+	if got := uris(); !equalPaths(got, want) {
+		t.Errorf("requests differ:\n got %v\nwant %v", got, want)
+	}
+}
+
+// TestPageSizeKeyedPaginationResources checks that items in "resources" are
+// detected, with an empty "pagination" object ending paging at a short page.
+func TestPageSizeKeyedPaginationResources(t *testing.T) {
+	client, uris := fakeAPI(t, constAPI(map[string]any{
+		"resources":  []map[string]any{{"id": 1, "resourceId": "arn:aws:s3:::my-bucket", "resourceName": "my-bucket", "resourceType": "CONTAINER"}},
+		"pagination": map[string]any{},
+	}))
+	res, err := NewPageSizeKeyedPagination()(context.Background(), client, "/x")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := res.Get("0.resourceName").String(); got != "my-bucket" || len(res.Array()) != 1 {
+		t.Errorf("want one item my-bucket, got %s", res.Raw)
+	}
+	if got := uris(); len(got) != 1 {
+		t.Errorf("want 1 request, got %v", got)
+	}
+}
+
+// TestPageSizeKeyedPaginationTotalPathOverride checks that WithTotalPath
+// replaces the default "pagination.totalItems".
+func TestPageSizeKeyedPaginationTotalPathOverride(t *testing.T) {
+	items := testItems(4)
+	client, uris := fakeAPI(t, func(r *http.Request) any {
+		page, size := queryInt(r, "page", 1), queryInt(r, "size", 0)
+		return map[string]any{"data": window(items, (page-1)*size, size), "meta": map[string]int{"count": len(items)}}
+	})
+	res, err := NewPageSizeKeyedPagination(WithTotalPath("meta.count"), WithLimit(2))(context.Background(), client, "/x")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if n := len(res.Array()); n != len(items) {
+		t.Errorf("want %d items, got %d", len(items), n)
+	}
+	if got := uris(); len(got) != 2 {
+		t.Errorf("want 2 requests, got %v", got)
 	}
 }

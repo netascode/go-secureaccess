@@ -18,7 +18,7 @@ type Paginator func(ctx context.Context, client *Client, path string, mods ...fu
 
 // itemKeys lists the top-level fields that may carry the items in keyed
 // paginator responses, in detection order.
-var itemKeys = []string{"results", "data", "items", "regions"}
+var itemKeys = []string{"results", "data", "items", "regions", "resources"}
 
 // totalKeys lists the fields that may carry the total number of items in keyed
 // paginator responses, in detection order.
@@ -41,13 +41,17 @@ type paginatorConfig struct {
 	totalPath string
 	// limit is the number of items requested per page.
 	limit int
+	// sizeParam is the query parameter carrying the page size in page-based
+	// keyed requests, "limit" or "size". Set by the strategy, not by options.
+	sizeParam string
 }
 
 // WithItemsPath sets the GJSON path of the items array in keyed responses,
 // e.g. "fileTypes" or "data.applications". Without it, the items are read
 // from the first of the known top-level fields ("results", "data", "items",
-// "regions") holding an array. Keys containing GJSON special characters (".",
-// "*", "?") must be escaped with "\". Used by the keyed paginators.
+// "regions", "resources") holding an array. Keys containing GJSON special
+// characters (".", "*", "?") must be escaped with "\". Used by the keyed
+// paginators.
 func WithItemsPath(path string) PaginatorOption {
 	return func(c *paginatorConfig) error {
 		if path == "" {
@@ -62,8 +66,8 @@ func WithItemsPath(path string) PaginatorOption {
 // responses, e.g. "total" or "meta.total". Without it, the total is read from
 // the first of the known fields ("count", "total", "meta.total") present in
 // the first page. Keys containing GJSON special characters (".", "*", "?")
-// must be escaped with "\". Used by NewOffsetLimitKeyedPagination and
-// NewPageLimitKeyedPagination.
+// must be escaped with "\". Used by NewOffsetLimitKeyedPagination,
+// NewPageLimitKeyedPagination and NewPageSizeKeyedPagination.
 func WithTotalPath(path string) PaginatorOption {
 	return func(c *paginatorConfig) error {
 		if path == "" {
@@ -161,7 +165,12 @@ var (
 	}
 	pageLimitKeyed = paginatorStrategy{
 		name:     "PageLimitKeyedPagination",
-		defaults: paginatorConfig{limit: 100},
+		defaults: paginatorConfig{limit: 100, sizeParam: "limit"},
+		run:      pageLimitKeyedRun,
+	}
+	pageSizeKeyed = paginatorStrategy{
+		name:     "PageSizeKeyedPagination",
+		defaults: paginatorConfig{limit: 100, sizeParam: "size", totalPath: "pagination.totalItems"},
 		run:      pageLimitKeyedRun,
 	}
 	pageLimitMap = paginatorStrategy{
@@ -367,8 +376,8 @@ func pageLimitKeyedRun(ctx context.Context, client *Client, path string, cfg pag
 	var key, totalField string
 	var collected int64
 	for page := 1; ; page++ {
-		// Get URL path with page and limit set
-		urlPath, err := pathWithPage(path, page, maxItems)
+		// Get URL path with page and page size set
+		urlPath, err := pathWithPage(path, page, cfg.sizeParam, maxItems)
 		if err != nil {
 			return Res{}, err
 		}
@@ -412,6 +421,17 @@ func pageLimitKeyedRun(ctx context.Context, client *Client, path string, cfg pag
 	return merged.result(last), nil
 }
 
+// NewPageSizeKeyedPagination returns a Paginator that behaves like
+// NewPageLimitKeyedPagination, but requests pages with the page and size query
+// parameters, and reads the total number of items from "pagination.totalItems"
+// unless WithTotalPath is set, e.g. for responses like
+// {"data": [...], "pagination": {"currentPage": 1, "totalItems": 0, "totalPages": 0}}.
+// Options used: WithItemsPath, WithTotalPath and WithLimit (default 100).
+// It panics if an option is nil or invalid.
+func NewPageSizeKeyedPagination(opts ...PaginatorOption) Paginator {
+	return pageSizeKeyed.build(opts)
+}
+
 // NewPageLimitMapPagination returns a Paginator for responses that are a JSON
 // object mapping item IDs to items, without any paging metadata. It requests
 // pages with the page and limit query parameters, starting at page 1, until a
@@ -430,7 +450,7 @@ func pageLimitMapRun(ctx context.Context, client *Client, path string, cfg pagin
 	var last Res
 	for page := 1; ; page++ {
 		// Get URL path with page and limit set
-		urlPath, err := pathWithPage(path, page, maxItems)
+		urlPath, err := pathWithPage(path, page, "limit", maxItems)
 		if err != nil {
 			return Res{}, err
 		}
@@ -480,7 +500,7 @@ func pageLimitListRun(ctx context.Context, client *Client, path string, cfg pagi
 	var last Res
 	for page := 1; ; page++ {
 		// Get URL path with page and limit set
-		urlPath, err := pathWithPage(path, page, maxItems)
+		urlPath, err := pathWithPage(path, page, "limit", maxItems)
 		if err != nil {
 			return Res{}, err
 		}

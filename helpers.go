@@ -78,9 +78,10 @@ func pathWithOffset(path string, offset, limit int) (string, error) {
 	return u.String(), nil
 }
 
-// pathWithPage returns path with the page and limit query parameters set,
-// replacing them if they are already present.
-func pathWithPage(path string, page, limit int) (string, error) {
+// pathWithPage returns path with the page query parameter and the page size
+// query parameter sizeParam (e.g. "limit" or "size") set, replacing them if
+// they are already present.
+func pathWithPage(path string, page int, sizeParam string, limit int) (string, error) {
 	u, err := url.Parse(path)
 	if err != nil {
 		return path, err
@@ -88,7 +89,7 @@ func pathWithPage(path string, page, limit int) (string, error) {
 
 	q := u.Query()
 	q.Set("page", strconv.Itoa(page))
-	q.Set("limit", strconv.Itoa(limit))
+	q.Set(sizeParam, strconv.Itoa(limit))
 	u.RawQuery = q.Encode()
 
 	return u.String(), nil
