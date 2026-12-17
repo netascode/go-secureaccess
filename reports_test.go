@@ -19,7 +19,7 @@ func newTestServer(t *testing.T, failStatus int, ok ...string) (*httptest.Server
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/auth/v2/token" {
-			w.Write([]byte(`{"access_token":"token","expires_in":3600}`))
+			_, _ = w.Write([]byte(`{"access_token":"token","expires_in":3600}`))
 			return
 		}
 		mu.Lock()
@@ -27,7 +27,7 @@ func newTestServer(t *testing.T, failStatus int, ok ...string) (*httptest.Server
 		mu.Unlock()
 		for _, p := range ok {
 			if r.URL.Path == p {
-				w.Write([]byte(`{"data":{}}`))
+				_, _ = w.Write([]byte(`{"data":{}}`))
 				return
 			}
 		}

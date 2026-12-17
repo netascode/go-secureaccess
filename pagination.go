@@ -14,6 +14,9 @@ import (
 // returns an error when it cannot find the items in the response. The
 // returned Res carries the HTTP status code and request ID of the last page
 // requested. All pages share the request ID set by Client.GetAllWithPaginator.
+// The built-in paginators that request several pages return an error when a
+// page repeats the previous one, as the endpoint then ignores the paging query
+// parameter and would otherwise be paged forever.
 type Paginator func(ctx context.Context, client *Client, path string, mods ...func(*Req)) (Res, error)
 
 // itemKeys lists the top-level fields that may carry the items in keyed
@@ -80,8 +83,9 @@ func WithTotalPath(path string) PaginatorOption {
 
 // WithLimit sets the number of items requested per page. It must not exceed
 // the maximum page size of the endpoint: paginators ending at a short page
-// would stop after the first page, and offset-based paginators would skip
-// items, both without an error. Used by all paginators making paged requests.
+// would stop after the first page without an error.
+// NewOffsetLimitKeyedPagination is not affected, as it follows the total. Used
+// by all paginators making paged requests.
 func WithLimit(limit int) PaginatorOption {
 	return func(c *paginatorConfig) error {
 		if limit <= 0 {
@@ -126,6 +130,34 @@ func (c paginatorConfig) noItemsError() error {
 		return fmt.Errorf("no items array found in %q field", c.itemsPath)
 	}
 	return fmt.Errorf("no items array found in any of %q fields", itemKeys)
+}
+
+// pageGuard detects a server that ignores the paging query parameter and
+// returns the same page again, which would make a paginator request pages
+// forever (or, with a total, return the same items several times).
+type pageGuard struct {
+	// param names the ignored query parameter in the error.
+	param string
+	// prev is the raw JSON of the previous non-empty page.
+	prev string
+}
+
+// check returns an error if page, a JSON array or object of items, is not
+// empty and equal to the previous page.
+func (g *pageGuard) check(page gjson.Result, desc string) error {
+	empty := true
+	page.ForEach(func(_, _ gjson.Result) bool {
+		empty = false
+		return false
+	})
+	if empty {
+		return nil
+	}
+	if page.Raw == g.prev {
+		return fmt.Errorf("%s repeats the previous page: the endpoint may not support the %q query parameter", desc, g.param)
+	}
+	g.prev = page.Raw
+	return nil
 }
 
 // paginatorStrategy is a pagination algorithm with its default settings.
@@ -208,9 +240,12 @@ var (
 // top-level array. The items field is detected on the first page from itemKeys,
 // unless WithItemsPath is set, and the total from totalKeys ("count", "total"
 // or "meta.total"). It requests pages with the offset and limit query
-// parameters, and merges their items into a single plain array. A response
-// without a total or "limit" is not paginated: it is returned as is when it is
-// a plain array, otherwise its detected items array is returned. A total of 0
+// parameters, advancing the offset by the number of items received, until the
+// total (as reported by the latest page) is reached, and merges their items
+// into a single plain array. An empty page before the total is an error. A
+// response without a total or "limit" is not paginated: it is returned as is
+// when it is a plain array, otherwise its detected items array is returned. A
+// total of 0
 // yields an empty array, even when the items field is null or missing. When no
 // items array is found otherwise, an error is returned. Options used:
 // WithItemsPath, WithTotalPath and WithLimit (default 100).
@@ -226,7 +261,8 @@ func offsetLimitKeyedRun(ctx context.Context, client *Client, path string, cfg p
 	var last Res
 	offset := 0
 	var count, limit int64
-	var key string
+	var key, countKey string
+	guard := pageGuard{param: "offset"}
 	for {
 		// Get URL path with offset and limit set
 		urlPath, err := pathWithOffset(path, offset, maxItems)
@@ -246,7 +282,7 @@ func offsetLimitKeyedRun(ctx context.Context, client *Client, path string, cfg p
 		if offset == 0 {
 			// Detect the fields carrying the items and the total
 			key = cfg.findItemsKey(raw)
-			countKey := cfg.findTotalKey(raw)
+			countKey = cfg.findTotalKey(raw)
 
 			var countRes gjson.Result
 			if countKey != "" {
@@ -288,19 +324,29 @@ func offsetLimitKeyedRun(ctx context.Context, client *Client, path string, cfg p
 				return Res{Result: items, StatusCode: raw.StatusCode, RequestID: raw.RequestID}, nil
 			}
 			log.Printf("[DEBUG] [ReqID: %s] Paginated response detected", raw.RequestID)
+		} else if c := raw.Get(countKey); c.Exists() {
+			// Follow the total, which shrinks if items are deleted meanwhile
+			count = c.Int()
 		}
 
-		merged.addAll(items)
+		if err := guard.check(items, fmt.Sprintf("page at offset %d", offset)); err != nil {
+			return raw, err
+		}
+		n := merged.addAll(items)
+
+		// Advance by the items received rather than by the page size
+		// requested, as the server may return fewer per page
+		offset += n
 
 		// If there are no more pages, stop reading
-		if count <= int64(offset+maxItems) {
+		if int64(offset) >= count {
 			break
 		}
+		if n == 0 {
+			return raw, fmt.Errorf("empty page at offset %d before reaching the total of %d items", offset, count)
+		}
 
-		log.Printf("[DEBUG] [ReqID: %s] Non-empty page at offset %d, requesting next page", raw.RequestID, offset)
-
-		// Increase offset to get next bulk of data
-		offset += maxItems
+		log.Printf("[DEBUG] [ReqID: %s] Non-empty page, requesting next page at offset %d", raw.RequestID, offset)
 	}
 
 	return merged.result(last), nil
@@ -321,6 +367,7 @@ func offsetLimitListRun(ctx context.Context, client *Client, path string, cfg pa
 
 	var merged arrayMerger
 	var last Res
+	guard := pageGuard{param: "offset"}
 	offset := 0
 	for {
 		// Get URL path with offset and limit set
@@ -338,6 +385,9 @@ func offsetLimitListRun(ctx context.Context, client *Client, path string, cfg pa
 
 		if !raw.IsArray() {
 			return raw, fmt.Errorf("unexpected non-array response (type %s) at offset %d", raw.Type, offset)
+		}
+		if err := guard.check(raw.Result, fmt.Sprintf("page at offset %d", offset)); err != nil {
+			return raw, err
 		}
 
 		// A short or empty page is the last one
@@ -374,6 +424,7 @@ func pageLimitKeyedRun(ctx context.Context, client *Client, path string, cfg pag
 	var merged arrayMerger
 	var last Res
 	var key, totalField string
+	guard := pageGuard{param: "page"}
 	var collected int64
 	for page := 1; ; page++ {
 		// Get URL path with page and page size set
@@ -403,6 +454,9 @@ func pageLimitKeyedRun(ctx context.Context, client *Client, path string, cfg pag
 			return raw, fmt.Errorf("unexpected non-array %q field (type %s) on page %d", key, items.Type, page)
 		}
 
+		if err := guard.check(items, fmt.Sprintf("page %d", page)); err != nil {
+			return raw, err
+		}
 		n := merged.addAll(items)
 		collected += int64(n)
 
@@ -448,6 +502,7 @@ func pageLimitMapRun(ctx context.Context, client *Client, path string, cfg pagin
 
 	var merged arrayMerger
 	var last Res
+	guard := pageGuard{param: "page"}
 	for page := 1; ; page++ {
 		// Get URL path with page and limit set
 		urlPath, err := pathWithPage(path, page, "limit", maxItems)
@@ -469,6 +524,10 @@ func pageLimitMapRun(ctx context.Context, client *Client, path string, cfg pagin
 
 		if !raw.IsObject() {
 			return raw, fmt.Errorf("unexpected non-object response (type %s) on page %d", raw.Type, page)
+		}
+
+		if err := guard.check(raw.Result, fmt.Sprintf("page %d", page)); err != nil {
+			return raw, err
 		}
 
 		// Append the map values, dropping their keys. A short or empty page is
@@ -498,6 +557,7 @@ func pageLimitListRun(ctx context.Context, client *Client, path string, cfg pagi
 
 	var merged arrayMerger
 	var last Res
+	guard := pageGuard{param: "page"}
 	for page := 1; ; page++ {
 		// Get URL path with page and limit set
 		urlPath, err := pathWithPage(path, page, "limit", maxItems)
@@ -514,6 +574,9 @@ func pageLimitListRun(ctx context.Context, client *Client, path string, cfg pagi
 
 		if !raw.IsArray() {
 			return raw, fmt.Errorf("unexpected non-array response (type %s) on page %d", raw.Type, page)
+		}
+		if err := guard.check(raw.Result, fmt.Sprintf("page %d", page)); err != nil {
+			return raw, err
 		}
 
 		// A short or empty page is the last one
@@ -613,14 +676,15 @@ func keyedNoPaginationRun(ctx context.Context, client *Client, path string, cfg 
 	}
 	key := cfg.findItemsKey(raw)
 	if key == "" || !raw.Get(key).IsArray() {
-		return raw, fmt.Errorf("[ReqID: %s] %w", raw.RequestID, cfg.noItemsError())
+		return raw, cfg.noItemsError()
 	}
-	raw.Result = raw.Result.Get(key)
+	raw.Result = raw.Get(key)
 	return raw, nil
 }
 
 // NewListNoPagination returns a Paginator that returns all items in a single
-// request without any paging. It uses no options, and exists so that all
+// request without any paging. The response must be a plain JSON array,
+// otherwise an error is returned. It uses no options, and exists so that all
 // paginators can be built the same way.
 // It panics if an option is nil or invalid.
 func NewListNoPagination(opts ...PaginatorOption) Paginator {
@@ -630,7 +694,14 @@ func NewListNoPagination(opts ...PaginatorOption) Paginator {
 func listNoPaginationRun(ctx context.Context, client *Client, path string, _ paginatorConfig, mods ...func(*Req)) (Res, error) {
 
 	// Execute query
-	return client.get(ctx, path, mods...)
+	raw, err := client.get(ctx, path, mods...)
+	if err != nil {
+		return raw, err
+	}
+	if !raw.IsArray() {
+		return raw, fmt.Errorf("unexpected non-array response (type %s)", raw.Type)
+	}
+	return raw, nil
 }
 
 // NewOffsetLikePageLimitListPagination returns a Paginator that behaves like
@@ -647,6 +718,7 @@ func offsetLikePageLimitListRun(ctx context.Context, client *Client, path string
 
 	var merged arrayMerger
 	var last Res
+	guard := pageGuard{param: "offset"}
 	for offset := 0; ; offset += 1 {
 		// Get URL path with offset and limit set
 		urlPath, err := pathWithOffset(path, offset, maxItems)
@@ -663,6 +735,9 @@ func offsetLikePageLimitListRun(ctx context.Context, client *Client, path string
 
 		if !raw.IsArray() {
 			return raw, fmt.Errorf("unexpected non-array response (type %s) at offset %d", raw.Type, offset)
+		}
+		if err := guard.check(raw.Result, fmt.Sprintf("page at offset %d", offset)); err != nil {
+			return raw, err
 		}
 
 		// Only an empty page marks the end
