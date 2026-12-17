@@ -62,8 +62,12 @@ type Client struct {
 	// BackoffDelayFactor is the backoff delay factor (multiplier for exponential backoff)
 	BackoffDelayFactor float64
 
-	// authenticationMutex makes sure that authentication-related operations are properly synchronized.
+	// authenticationMutex guards accessToken.
 	authenticationMutex sync.RWMutex
+	// authSem lets one authentication run at a time. It is a channel rather
+	// than a mutex, so that requests waiting for it can give up when their
+	// context is done.
+	authSem chan struct{}
 	// expirationTime is the timestamp of the authentication token expiration
 	// Token expiration time is one hour by default. Not tracking this explicitly.
 	// Refresh will happen after failed request
@@ -116,6 +120,7 @@ func NewClient(url, key, secret string, mods ...func(*Client)) (*Client, error) 
 		routes:              newRouteRegistry(),
 		gate:                newModeGate(),
 		reports:             &reportsPrefix{},
+		authSem:             make(chan struct{}, 1),
 	}
 
 	// Apply all modifiers to the client before performing cross-field validation.
@@ -139,23 +144,60 @@ func NewClient(url, key, secret string, mods ...func(*Client)) (*Client, error) 
 	return client, nil
 }
 
-// Replace the default HTTP client with a custom one.
+// CustomHttpClient replaces the default HTTP client with a custom one. Options
+// passed after it, such as Insecure and RequestTimeout, modify httpClient.
 func CustomHttpClient(httpClient *http.Client) func(*Client) {
 	return func(client *Client) {
+		if httpClient == nil {
+			client.configErrs = append(client.configErrs,
+				fmt.Errorf("CustomHttpClient: HTTP client must not be nil"))
+			return
+		}
 		client.HttpClient = httpClient
 	}
 }
 
 // Insecure determines if insecure https connections are allowed. Default value is false.
+// With a custom HTTP client, its Transport must be nil or an *http.Transport.
 func Insecure(x bool) func(*Client) {
 	return func(client *Client) {
-		client.HttpClient.Transport.(*http.Transport).TLSClientConfig.InsecureSkipVerify = x
+		if client.HttpClient == nil {
+			return // reported by CustomHttpClient
+		}
+		switch tr := client.HttpClient.Transport.(type) {
+		case *http.Transport:
+			if tr.TLSClientConfig == nil {
+				tr.TLSClientConfig = &tls.Config{}
+			}
+			tr.TLSClientConfig.InsecureSkipVerify = x
+		case nil:
+			// A nil Transport means http.DefaultTransport, which verifies
+			// certificates.
+			if !x {
+				return
+			}
+			def, ok := http.DefaultTransport.(*http.Transport)
+			if !ok {
+				client.configErrs = append(client.configErrs, fmt.Errorf(
+					"Insecure: http.DefaultTransport is a %T, not an *http.Transport", http.DefaultTransport))
+				return
+			}
+			insecure := def.Clone()
+			insecure.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+			client.HttpClient.Transport = insecure
+		default:
+			client.configErrs = append(client.configErrs, fmt.Errorf(
+				"Insecure: the HTTP client's Transport is a %T, not an *http.Transport", tr))
+		}
 	}
 }
 
 // RequestTimeout modifies the HTTP request timeout from the default of 60 seconds.
 func RequestTimeout(x time.Duration) func(*Client) {
 	return func(client *Client) {
+		if client.HttpClient == nil {
+			return // reported by CustomHttpClient
+		}
 		client.HttpClient.Timeout = x
 	}
 }
@@ -225,7 +267,7 @@ func BackoffMaxDelay(x int) func(*Client) {
 // than the one before it.
 func BackoffDelayFactor(x float64) func(*Client) {
 	return func(client *Client) {
-		if x < 1 {
+		if math.IsNaN(x) || math.IsInf(x, 0) || x < 1 {
 			client.configErrs = append(client.configErrs,
 				fmt.Errorf("BackoffDelayFactor must be a finite number >= 1, got %v", x))
 			return
@@ -268,7 +310,12 @@ func (client *Client) NewReq(ctx context.Context, method, uri string, body io.Re
 //	res, err := client.Do(req)
 //
 // Like http.Client.Do, the context comes from the request rather than from a
-// separate parameter, so there is only ever one context in play.
+// separate parameter, so there is only ever one context in play. Do reads and
+// closes the request body, and otherwise leaves req.HttpReq unchanged: it
+// sends a copy.
+//
+// Read requests (GET, HEAD, OPTIONS) and write requests never run at the same
+// time (see modeGate).
 func (client *Client) Do(req Req) (Res, error) {
 	if req.HttpReq == nil {
 		return Res{}, fmt.Errorf("invalid request: HttpReq is nil, use Client.NewReq to build a request")
@@ -276,30 +323,34 @@ func (client *Client) Do(req Req) (Res, error) {
 
 	ctx := req.HttpReq.Context()
 
-	err := client.Authenticate(ctx, "")
-	if err != nil {
-		return Res{}, err
-	}
-
-	req.HttpReq.Header.Add("Content-Type", "application/json")
-	req.HttpReq.Header.Add("Accept", "application/json")
-	req.HttpReq.Header.Add("User-Agent", client.UserAgent)
-
-	// retain the request body across multiple attempts
+	// Retain the request body across multiple attempts.
 	var body []byte
 	if req.HttpReq.Body != nil {
+		var err error
 		body, err = io.ReadAll(req.HttpReq.Body)
+		_ = req.HttpReq.Body.Close()
 		if err != nil {
 			return Res{}, fmt.Errorf("failed to read request body: %w", err)
 		}
 	}
 
-	if req.HttpReq.Method != http.MethodGet {
-		if err := client.gate.enterWrite(ctx); err != nil {
-			return Res{}, fmt.Errorf("waiting for write access: %w", err)
-		}
-		defer client.gate.leaveWrite()
+	// Work on a copy, so that the caller's request is not modified.
+	req.HttpReq = req.HttpReq.Clone(ctx)
+
+	if err := client.Authenticate(ctx, ""); err != nil {
+		return Res{}, err
 	}
+
+	setDefaultHeader(req.HttpReq.Header, "Content-Type", "application/json")
+	setDefaultHeader(req.HttpReq.Header, "Accept", "application/json")
+	setDefaultHeader(req.HttpReq.Header, "User-Agent", client.UserAgent)
+
+	mode := gateModeOf(req.HttpReq.Method)
+	release, err := client.gate.acquire(ctx, mode)
+	if err != nil {
+		return Res{RequestID: req.RequestID}, fmt.Errorf("waiting for %s access: %w", mode, err)
+	}
+	defer release()
 
 	if isReportsPath(req.HttpReq.URL.Path) {
 		return client.doReports(ctx, req, body)
@@ -313,8 +364,12 @@ func (client *Client) Do(req Req) (Res, error) {
 // StatusCode, or 0 if no response was received, and the request ID.
 func (client *Client) doWithRetries(ctx context.Context, req Req, body []byte) (Res, error) {
 	// Save current auth token. In case of 401, we can check if the token has changed in the meantime
-	accessToken := client.AccessToken()
+	accessToken, err := client.currentToken(ctx)
+	if err != nil {
+		return Res{RequestID: req.RequestID}, err
+	}
 	req.HttpReq.Header.Set("Authorization", "Bearer "+accessToken)
+	reauthenticated := false
 
 	key := req.RateLimitKey
 	if key == "" {
@@ -349,7 +404,7 @@ func (client *Client) doWithRetries(ctx context.Context, req Req, body []byte) (
 		}
 
 		bodyBytes, err := io.ReadAll(httpRes.Body)
-		httpRes.Body.Close()
+		_ = httpRes.Body.Close()
 		if err != nil {
 			if ok := client.backoff(ctx, attempts); !ok {
 				log.Printf("[ERROR] [ReqID: %s] Cannot decode response body: %+v", req.RequestID, err)
@@ -369,7 +424,7 @@ func (client *Client) doWithRetries(ctx context.Context, req Req, body []byte) (
 
 		log.Printf("[DEBUG] [ReqID: %s] HTTP Response Headers (StatusCode %d): %s", req.RequestID, httpRes.StatusCode, formatHeaders(httpRes.Header))
 		if req.LogPayload {
-			log.Printf("[DEBUG] [ReqID: %s] HTTP Response (StatusCode %d): %s", req.RequestID, httpRes.StatusCode, res.Raw)
+			log.Printf("[DEBUG] [ReqID: %s] HTTP Response (StatusCode %d): %s", req.RequestID, httpRes.StatusCode, redactPayload(res.Raw))
 		}
 
 		if httpRes.StatusCode >= 200 && httpRes.StatusCode <= 299 {
@@ -395,22 +450,34 @@ func (client *Client) doWithRetries(ctx context.Context, req Req, body []byte) (
 			continue
 		}
 
+		// Expired token: the client does not track token expiry, so a 401 is
+		// what triggers a refresh. The first refresh of a request does not
+		// count toward MaxRetries, so that even with MaxRetries(0) an expired
+		// token is replaced instead of failing every later request.
+		if httpRes.StatusCode == http.StatusUnauthorized && (!reauthenticated || attempts < client.MaxRetries) {
+			log.Printf("[DEBUG] [ReqID: %s] Invalid session detected. Reauthenticating...", req.RequestID)
+			if err := client.Authenticate(ctx, accessToken); err != nil {
+				log.Printf("[ERROR] [ReqID: %s] HTTP Request failed: StatusCode 401: reauthentication failed: %s", req.RequestID, err)
+				return res, fmt.Errorf("HTTP Request failed: StatusCode 401: reauthentication failed: %w", err)
+			}
+			if !reauthenticated {
+				reauthenticated = true
+				attempts-- // not a MaxRetries attempt
+			}
+			// Save authentication token in case next 401 is received
+			accessToken, err = client.currentToken(ctx)
+			if err != nil {
+				return res, err
+			}
+			req.HttpReq.Header.Set("Authorization", "Bearer "+accessToken)
+			continue
+		}
+
 		// Check the retry budget only; each branch below does its own waiting.
 		if attempts >= client.MaxRetries {
 			log.Printf("[ERROR] [ReqID: %s] HTTP Request failed: StatusCode %v", req.RequestID, httpRes.StatusCode)
 			log.Printf("[DEBUG] [ReqID: %s] Exit from Do method", req.RequestID)
 			return res, fmt.Errorf("HTTP Request failed: StatusCode %v", httpRes.StatusCode)
-		} else if httpRes.StatusCode == 401 {
-			log.Printf("[DEBUG] [ReqID: %s] Invalid session detected. Reauthenticating...", req.RequestID)
-			err := client.Authenticate(ctx, accessToken)
-			if err != nil {
-				log.Printf("[DEBUG] [ReqID: %s] HTTP Request failed: StatusCode 401: Reauthentication failed with StatusCode (%d): %s", req.RequestID, httpRes.StatusCode, err.Error())
-				return res, fmt.Errorf("HTTP Request failed: StatusCode 401: Reauthentication failed with StatusCode (%d): %s", httpRes.StatusCode, err.Error())
-			}
-			// Save authentication token in case next 401 is received
-			accessToken = client.AccessToken()
-			req.HttpReq.Header.Set("Authorization", "Bearer "+accessToken)
-			continue
 		} else if isRetryableStatus(httpRes.StatusCode) {
 			if wait, ok := retryAfter(httpRes.Header); ok {
 				if wait > MaxRetryAfterDelay {
@@ -447,9 +514,19 @@ func (client *Client) do(ctx context.Context, req Req, body []byte, bucket *rout
 		return nil, false, fmt.Errorf("rate limiter: %w", err)
 	}
 
-	req.HttpReq.Body = io.NopCloser(bytes.NewReader(body))
+	// A fresh body for each attempt, with its length known, so that it is not
+	// sent chunked.
+	if len(body) == 0 {
+		req.HttpReq.Body = http.NoBody
+		req.HttpReq.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+	} else {
+		req.HttpReq.Body = io.NopCloser(bytes.NewReader(body))
+		req.HttpReq.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+	}
+	req.HttpReq.ContentLength = int64(len(body))
+
 	if req.LogPayload {
-		log.Printf("[DEBUG] [ReqID: %s] HTTP Request: %s, %s, %s", req.RequestID, req.HttpReq.Method, req.HttpReq.URL, string(body))
+		log.Printf("[DEBUG] [ReqID: %s] HTTP Request: %s, %s, %s", req.RequestID, req.HttpReq.Method, req.HttpReq.URL, redactPayload(string(body)))
 	} else {
 		log.Printf("[DEBUG] [ReqID: %s] HTTP Request: %s, %s", req.RequestID, req.HttpReq.Method, req.HttpReq.URL)
 	}
@@ -461,11 +538,6 @@ func (client *Client) do(ctx context.Context, req Req, body []byte, bucket *rout
 // Get makes a GET request and returns a GJSON result.
 // It does the exact request it is told to do, without pagination.
 func (client *Client) Get(ctx context.Context, path string, mods ...func(*Req)) (Res, error) {
-	if err := client.gate.enterRead(ctx); err != nil {
-		return Res{}, fmt.Errorf("waiting for read access: %w", err)
-	}
-	defer client.gate.leaveRead()
-
 	return client.get(ctx, path, mods...)
 }
 
@@ -475,11 +547,18 @@ func (client *Client) Get(ctx context.Context, path string, mods ...func(*Req)) 
 // items cannot be found in the response. A nil Paginator disables pagination:
 // a single request is made and its response must be a plain array, otherwise
 // an error is returned.
+//
+// Read access is held for all pages, so no write request runs between them.
+// The Paginator must therefore not make write requests: they would fail.
 func (client *Client) GetAllWithPaginator(ctx context.Context, path string, paginate Paginator, mods ...func(*Req)) (Res, error) {
-	if err := client.gate.enterRead(ctx); err != nil {
+	release, err := client.gate.acquire(ctx, modeRead)
+	if err != nil {
 		return Res{}, fmt.Errorf("waiting for read access: %w", err)
 	}
-	defer client.gate.leaveRead()
+	defer release()
+	// The page requests run under this read access, instead of waiting for
+	// their own (and possibly behind a write that waits for this one).
+	ctx = client.gate.withHold(ctx, modeRead)
 
 	// Track all page requests under a single ID. Prepending builds a new slice,
 	// so the caller's mods are never modified, and a RequestID passed by the
@@ -568,32 +647,64 @@ func (client *Client) AccessToken() string {
 // currentAccessToken is the token used in the request. This helps to
 // determine, if accessToken needs refreshing or has already been refreshed by other thread.
 // currentAccessToken can be an empty string.
+//
+// One authentication runs at a time. Callers waiting for it, like the one
+// running it, return when ctx is done.
 func (client *Client) Authenticate(ctx context.Context, currentAccessToken string) error {
-	client.authenticationMutex.Lock()
-	defer client.authenticationMutex.Unlock()
-
-	if client.accessToken != "" {
-		if currentAccessToken == "" {
-			// accessToken is present, no error reported, do nothing
-			return nil
-		}
-
-		if currentAccessToken != client.accessToken {
-			// accessToken has changed since the last request
-			// we assume some other thread has already refreshed it, do nothing
-			return nil
-		}
+	// Fast path: a token is present and the caller did not report it invalid.
+	if currentAccessToken == "" && client.AccessToken() != "" {
+		return nil
 	}
 
+	select {
+	case client.authSem <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("authentication: %w", ctx.Err())
+	}
+	defer func() { <-client.authSem }()
+
+	client.authenticationMutex.Lock()
+	if client.accessToken != "" && (currentAccessToken == "" || currentAccessToken != client.accessToken) {
+		// Present and not reported invalid, or already refreshed by
+		// another request while this one waited: nothing to do.
+		client.authenticationMutex.Unlock()
+		return nil
+	}
 	// No accessToken or current accessToken is invalid - do the authentication
 	// Whatever we have is invalid, so clear it before attempting authentication
 	client.accessToken = ""
+	client.authenticationMutex.Unlock()
 
+	token, err := client.requestToken(ctx)
+	if err != nil {
+		return err
+	}
+	client.authenticationMutex.Lock()
+	client.accessToken = token
+	client.authenticationMutex.Unlock()
+	return nil
+}
+
+// currentToken returns the access token, authenticating first if there is
+// none, e.g. because another request's authentication failed or is running.
+func (client *Client) currentToken(ctx context.Context) (string, error) {
+	for {
+		if token := client.AccessToken(); token != "" {
+			return token, nil
+		}
+		if err := client.Authenticate(ctx, ""); err != nil {
+			return "", err
+		}
+	}
+}
+
+// requestToken requests a new access token, retrying as configured.
+func (client *Client) requestToken(ctx context.Context) (string, error) {
 	body := strings.NewReader("grant_type=client_credentials")
 	req, err := client.NewReq(ctx, "POST", "/auth/v2/token", body, NoLogPayload)
 	if err != nil {
 		log.Printf("[ERROR] Authentication failed: %v", err)
-		return err
+		return "", err
 	}
 	req.HttpReq.Header.Set("User-Agent", client.UserAgent)
 	req.HttpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -603,57 +714,56 @@ func (client *Client) Authenticate(ctx context.Context, currentAccessToken strin
 	for attempts := 0; ; attempts++ {
 		req.HttpReq.Body, err = req.HttpReq.GetBody()
 		if err != nil {
-			return err
+			return "", err
 		}
 		httpRes, err := client.HttpClient.Do(req.HttpReq)
 		if err != nil {
 			if !client.backoff(ctx, attempts) {
 				log.Printf("[ERROR] Authentication failed: HTTP Connection error occurred: %+v", err)
-				return fmt.Errorf("authentication failed: %w", err)
+				return "", fmt.Errorf("authentication failed: %w", err)
 			}
 			log.Printf("[ERROR] Authentication failed: HTTP Connection failed: %s, retries: %v", err, attempts)
 			continue
 		}
 		bodyBytes, _ := io.ReadAll(httpRes.Body)
-		httpRes.Body.Close()
+		_ = httpRes.Body.Close()
 
 		if httpRes.StatusCode == 200 {
-			bodyJson := gjson.ParseBytes(bodyBytes)
-			client.accessToken = bodyJson.Get("access_token").String()
-			if client.accessToken == "" {
-				return fmt.Errorf("authentication failed: access token not found in response")
+			token := gjson.GetBytes(bodyBytes, "access_token").String()
+			if token == "" {
+				return "", fmt.Errorf("authentication failed: access token not found in response")
 			}
-			// Token expiration time is one hour by default. Not tracking this explicitly. Refresh will happen after failed request
-			// client.expirationTime = time.Now().Add(time.Duration(bodyJson.Get("expires_in").Int()) * time.Second)
+			// Token expiration time is one hour by default. Not tracking this
+			// explicitly: a 401 triggers the refresh (see doWithRetries).
 			log.Printf("[DEBUG] Authentication successful")
-			return nil
+			return token, nil
 		}
 
 		if attempts >= client.MaxRetries {
 			log.Printf("[ERROR] Authentication failed: retries: %v, StatusCode %v, response body: %s", attempts, httpRes.StatusCode, string(bodyBytes))
-			return fmt.Errorf("authentication failed: retries: %v, statuscode: %v, response body: %s", attempts, httpRes.StatusCode, string(bodyBytes))
+			return "", fmt.Errorf("authentication failed: retries: %v, statuscode: %v, response body: %s", attempts, httpRes.StatusCode, string(bodyBytes))
 		} else if isRetryableStatus(httpRes.StatusCode) {
 			if wait, ok := retryAfter(httpRes.Header); ok {
 				if wait > MaxRetryAfterDelay {
 					log.Printf("[ERROR] Authentication failed: StatusCode %v, Retry-After %v exceeds maximum of %v", httpRes.StatusCode, wait, MaxRetryAfterDelay)
-					return fmt.Errorf("authentication failed: statuscode: %v, Retry-After %v exceeds maximum of %v", httpRes.StatusCode, wait, MaxRetryAfterDelay)
+					return "", fmt.Errorf("authentication failed: statuscode: %v, Retry-After %v exceeds maximum of %v", httpRes.StatusCode, wait, MaxRetryAfterDelay)
 				}
 				// Never retry immediately: wait at least the minimum backoff delay.
 				wait = max(wait, time.Duration(client.BackoffMinDelay)*time.Second)
 				log.Printf("[WARNING] Authentication failed: retries: %v, StatusCode %v, waiting %v (Retry-After: %q)", attempts, httpRes.StatusCode, wait, httpRes.Header.Get("Retry-After"))
 				if !sleepCtx(ctx, wait) {
-					return fmt.Errorf("authentication: %w", ctx.Err())
+					return "", fmt.Errorf("authentication: %w", ctx.Err())
 				}
 			} else {
 				if !client.backoff(ctx, attempts) {
-					return fmt.Errorf("authentication: %w", ctx.Err())
+					return "", fmt.Errorf("authentication: %w", ctx.Err())
 				}
 			}
 			continue
 		}
 
 		log.Printf("[ERROR] Authentication failed: retries: %v, StatusCode %v, response body: %s", attempts, httpRes.StatusCode, string(bodyBytes))
-		return fmt.Errorf("authentication failed: retries: %v, statuscode: %v, response body: %s", attempts, httpRes.StatusCode, string(bodyBytes))
+		return "", fmt.Errorf("authentication failed: retries: %v, statuscode: %v, response body: %s", attempts, httpRes.StatusCode, string(bodyBytes))
 	}
 }
 

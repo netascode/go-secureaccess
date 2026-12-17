@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/tidwall/gjson"
 )
 
 // sensitiveHeaders are never logged in full; their values are replaced with a
@@ -45,6 +47,85 @@ func formatHeaders(h http.Header) string {
 	}
 
 	return strings.Join(parts, " | ")
+}
+
+// setDefaultHeader sets header key to value unless the request already has it.
+func setDefaultHeader(h http.Header, key, value string) {
+	if h.Get(key) == "" {
+		h.Set(key, value)
+	}
+}
+
+// sensitiveKeyParts mark the JSON fields whose values are never logged: a
+// field is sensitive when its name, lowercased and without "_" and "-",
+// contains one of them.
+var sensitiveKeyParts = []string{
+	"password", "passphrase", "secret", "psk", "token", "privatekey", "apikey", "sharedkey", "credential",
+}
+
+var keySeparators = strings.NewReplacer("_", "", "-", "")
+
+// isSensitiveKey reports whether the values of JSON field key are redacted
+// from logs.
+func isSensitiveKey(key string) bool {
+	k := keySeparators.Replace(strings.ToLower(key))
+	for _, p := range sensitiveKeyParts {
+		if strings.Contains(k, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactPayload returns a JSON payload for logging, compacted, with the values
+// of sensitive fields (see sensitiveKeyParts) at any depth replaced by
+// "[REDACTED]". A payload that is not valid JSON is returned unchanged.
+func redactPayload(raw string) string {
+	if raw == "" || !gjson.Valid(raw) {
+		return raw
+	}
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	writeRedacted(&sb, gjson.Parse(raw))
+	return sb.String()
+}
+
+// writeRedacted writes r to sb, redacting the values of sensitive fields.
+func writeRedacted(sb *strings.Builder, r gjson.Result) {
+	switch {
+	case r.IsObject():
+		sb.WriteByte('{')
+		first := true
+		r.ForEach(func(k, v gjson.Result) bool {
+			if !first {
+				sb.WriteByte(',')
+			}
+			first = false
+			sb.WriteString(k.Raw)
+			sb.WriteByte(':')
+			if isSensitiveKey(k.String()) {
+				sb.WriteString(`"[REDACTED]"`)
+			} else {
+				writeRedacted(sb, v)
+			}
+			return true
+		})
+		sb.WriteByte('}')
+	case r.IsArray():
+		sb.WriteByte('[')
+		first := true
+		r.ForEach(func(_, v gjson.Result) bool {
+			if !first {
+				sb.WriteByte(',')
+			}
+			first = false
+			writeRedacted(sb, v)
+			return true
+		})
+		sb.WriteByte(']')
+	default:
+		sb.WriteString(r.Raw)
+	}
 }
 
 // generateRequestID generates a random string of the specified length.
