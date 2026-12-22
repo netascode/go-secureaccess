@@ -42,6 +42,10 @@ func main() {
 }
 ```
 
+## Limitations
+
+- Rate limits are tracked per route. Budgets that several routes share (for example DLP rules or reports) are not modelled, so requests to such routes can still receive HTTP 429. The client retries these, waiting for the `Retry-After` delay when the response sets one.
+
 ## Documentation
 
 See the [documentation](https://godoc.org/github.com/netascode/go-secureaccess) for more details.
