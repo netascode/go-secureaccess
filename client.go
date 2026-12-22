@@ -315,6 +315,7 @@ func (client *Client) doWithRetries(ctx context.Context, req Req, body []byte) (
 	// Save current auth token. In case of 401, we can check if the token has changed in the meantime
 	accessToken := client.AccessToken()
 	req.HttpReq.Header.Set("Authorization", "Bearer "+accessToken)
+	reauthenticated := false
 
 	key := req.RateLimitKey
 	if key == "" {
@@ -395,22 +396,33 @@ func (client *Client) doWithRetries(ctx context.Context, req Req, body []byte) (
 			continue
 		}
 
-		// Check the retry budget only; each branch below does its own waiting.
-		if attempts >= client.MaxRetries {
-			log.Printf("[ERROR] [ReqID: %s] HTTP Request failed: StatusCode %v", req.RequestID, httpRes.StatusCode)
-			log.Printf("[DEBUG] [ReqID: %s] Exit from Do method", req.RequestID)
-			return res, fmt.Errorf("HTTP Request failed: StatusCode %v", httpRes.StatusCode)
-		} else if httpRes.StatusCode == 401 {
+		// Expired token: the client does not track token expiry, so a 401 is
+		// what triggers a refresh. The first refresh of a request does not
+		// count toward MaxRetries, so that even with MaxRetries(0) an expired
+		// token is replaced instead of failing every later request. Further
+		// refreshes are retries, as before.
+		if httpRes.StatusCode == http.StatusUnauthorized && (!reauthenticated || attempts < client.MaxRetries) {
 			log.Printf("[DEBUG] [ReqID: %s] Invalid session detected. Reauthenticating...", req.RequestID)
 			err := client.Authenticate(ctx, accessToken)
 			if err != nil {
 				log.Printf("[DEBUG] [ReqID: %s] HTTP Request failed: StatusCode 401: Reauthentication failed with StatusCode (%d): %s", req.RequestID, httpRes.StatusCode, err.Error())
 				return res, fmt.Errorf("HTTP Request failed: StatusCode 401: Reauthentication failed with StatusCode (%d): %s", httpRes.StatusCode, err.Error())
 			}
+			if !reauthenticated {
+				reauthenticated = true
+				attempts-- // not a MaxRetries attempt
+			}
 			// Save authentication token in case next 401 is received
 			accessToken = client.AccessToken()
 			req.HttpReq.Header.Set("Authorization", "Bearer "+accessToken)
 			continue
+		}
+
+		// Check the retry budget only; each branch below does its own waiting.
+		if attempts >= client.MaxRetries {
+			log.Printf("[ERROR] [ReqID: %s] HTTP Request failed: StatusCode %v", req.RequestID, httpRes.StatusCode)
+			log.Printf("[DEBUG] [ReqID: %s] Exit from Do method", req.RequestID)
+			return res, fmt.Errorf("HTTP Request failed: StatusCode %v", httpRes.StatusCode)
 		} else if isRetryableStatus(httpRes.StatusCode) {
 			if wait, ok := retryAfter(httpRes.Header); ok {
 				if wait > MaxRetryAfterDelay {

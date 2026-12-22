@@ -37,3 +37,49 @@ func TestOffsetLimitKeyedPaginationEmpty(t *testing.T) {
 		})
 	}
 }
+
+// A server capping the page size below the requested limit: offset paging
+// advances by the items received, so none are skipped.
+func TestOffsetLimitKeyedPaginationServerCap(t *testing.T) {
+	items := testItems(120)
+	client, uris := fakeAPI(t, func(r *http.Request) any {
+		off := queryInt(r, "offset", 0)
+		return map[string]any{"count": len(items), "limit": 50, "data": window(items, off, 50)}
+	})
+	res, err := client.GetAllWithPaginator(context.Background(), "/x", NewOffsetLimitKeyedPagination())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(res.Array()); n != 120 {
+		t.Fatalf("got %d items, want 120 (requests %v)", n, uris())
+	}
+	for i, it := range res.Array() {
+		if it.Get("id").Int() != int64(i) {
+			t.Fatalf("item %d has id %d", i, it.Get("id").Int())
+		}
+	}
+}
+
+// Items deleted while paging: offset paging stops at the first empty page
+// instead of requesting the same offset again.
+func TestOffsetLimitKeyedPaginationItemsDeleted(t *testing.T) {
+	items := testItems(150)
+	client, uris := fakeAPI(t, func(r *http.Request) any {
+		off := queryInt(r, "offset", 0)
+		if off == 0 {
+			return map[string]any{"count": 150, "limit": 100, "data": window(items, 0, 100)}
+		}
+		// 20 items deleted meanwhile
+		return map[string]any{"count": 130, "limit": 100, "data": window(items[:130], off, 100)}
+	})
+	res, err := client.GetAllWithPaginator(context.Background(), "/x", NewOffsetLimitKeyedPagination())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(res.Array()); n != 130 {
+		t.Errorf("got %d items, want 130", n)
+	}
+	if n := len(uris()); n != 3 {
+		t.Errorf("got %d requests %v, want 3", n, uris())
+	}
+}

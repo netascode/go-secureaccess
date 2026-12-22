@@ -80,8 +80,9 @@ func WithTotalPath(path string) PaginatorOption {
 
 // WithLimit sets the number of items requested per page. It must not exceed
 // the maximum page size of the endpoint: paginators ending at a short page
-// would stop after the first page, and offset-based paginators would skip
-// items, both without an error. Used by all paginators making paged requests.
+// would stop after the first page without an error.
+// NewOffsetLimitKeyedPagination is not affected, as it pages up to the total.
+// Used by all paginators making paged requests.
 func WithLimit(limit int) PaginatorOption {
 	return func(c *paginatorConfig) error {
 		if limit <= 0 {
@@ -208,10 +209,12 @@ var (
 // top-level array. The items field is detected on the first page from itemKeys,
 // unless WithItemsPath is set, and the total from totalKeys ("count", "total"
 // or "meta.total"). It requests pages with the offset and limit query
-// parameters, and merges their items into a single plain array. A response
-// without a total or "limit" is not paginated: it is returned as is when it is
-// a plain array, otherwise its detected items array is returned. A total of 0
-// yields an empty array, even when the items field is null or missing. When no
+// parameters, advancing the offset by the number of items received, until the
+// total is reached or a page is empty, and merges their items into a single
+// plain array. A response without a total or "limit" is not paginated: it is
+// returned as is when it is a plain array, otherwise its detected items array
+// is returned. A total of 0 yields an empty array, even when the items field
+// is null or missing. When no
 // items array is found otherwise, an error is returned. Options used:
 // WithItemsPath, WithTotalPath and WithLimit (default 100).
 // It panics if an option is nil or invalid.
@@ -290,17 +293,19 @@ func offsetLimitKeyedRun(ctx context.Context, client *Client, path string, cfg p
 			log.Printf("[DEBUG] [ReqID: %s] Paginated response detected", raw.RequestID)
 		}
 
-		merged.addAll(items)
+		n := merged.addAll(items)
 
-		// If there are no more pages, stop reading
-		if count <= int64(offset+maxItems) {
+		// Advance by the items received rather than by the page size
+		// requested, as the server may return fewer items per page
+		offset += n
+
+		// Stop at the total, or at an empty page, e.g. when items were deleted
+		// since the first page
+		if int64(offset) >= count || n == 0 {
 			break
 		}
 
-		log.Printf("[DEBUG] [ReqID: %s] Non-empty page at offset %d, requesting next page", raw.RequestID, offset)
-
-		// Increase offset to get next bulk of data
-		offset += maxItems
+		log.Printf("[DEBUG] [ReqID: %s] Non-empty page, requesting next page at offset %d", raw.RequestID, offset)
 	}
 
 	return merged.result(last), nil
