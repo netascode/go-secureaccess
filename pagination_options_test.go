@@ -21,7 +21,7 @@ func fakeAPI(t *testing.T, handler func(r *http.Request) any) (*Client, func() [
 	var uris []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/auth/v2/token" {
-			_, _ = w.Write([]byte(`{"access_token":"token","expires_in":3600}`))
+			w.Write([]byte(`{"access_token":"token","expires_in":3600}`))
 			return
 		}
 		mu.Lock()
@@ -31,7 +31,7 @@ func fakeAPI(t *testing.T, handler func(r *http.Request) any) (*Client, func() [
 		if err != nil {
 			t.Errorf("marshal response: %v", err)
 		}
-		_, _ = w.Write(body)
+		w.Write(body)
 	}))
 	t.Cleanup(srv.Close)
 	return newTestClient(t, srv.URL), func() []string {

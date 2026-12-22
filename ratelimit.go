@@ -54,25 +54,18 @@ func routeKey(path string) string {
 	return strings.Join(segments, "/")
 }
 
-// isIDSegment reports whether a path segment looks like an object ID: it is
-// all digits, or it contains a digit, is at least minIDLength long (e.g. a
-// UUID) and is not an API version, or it is the ID of the default ZTA
-// profile. Short names with a digit, such as ipv6 or o365, are not IDs.
+// isIDSegment reports whether a path segment looks like an object ID: it
+// contains a digit and is not an API version, or it is the ID of the default
+// ZTA profile.
 func isIDSegment(s string) bool {
 	if s == "default-profile" {
 		return true
 	}
-	if s == "" || versionSegment.MatchString(s) {
+	if versionSegment.MatchString(s) {
 		return false
 	}
-	if strings.Trim(s, "0123456789") == "" {
-		return true
-	}
-	return len(s) >= minIDLength && strings.ContainsAny(s, "0123456789")
+	return strings.ContainsAny(s, "0123456789")
 }
-
-// minIDLength is the shortest non-numeric path segment taken as an object ID.
-const minIDLength = 8
 
 // routeRegistry holds the rate limit state of each route.
 type routeRegistry struct {

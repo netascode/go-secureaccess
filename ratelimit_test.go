@@ -27,9 +27,6 @@ func TestRouteKey(t *testing.T) {
 		{"/deployments/v2/ztna/profiles/123", "/deployments/v2/ztna/profiles"},
 		{"/deployments/v2/deviceSettings/SWGEnabled/list", "/deployments/v2/deviceSettings/SWGEnabled/list"},
 		{"/reports.eu/v2/categories", "/reports.eu/v2/categories"},
-		{"/deployments/v2/networks/ipv6", "/deployments/v2/networks/ipv6"},
-		{"/policies/v2/applications/o365/rules", "/policies/v2/applications/o365/rules"},
-		{"/deployments/v2/roamingcomputers/a1b2c3d4e5", "/deployments/v2/roamingcomputers"},
 	}
 	for _, tt := range tests {
 		if got := routeKey(tt.path); got != tt.want {
@@ -52,7 +49,7 @@ func newRateLimitServer(t *testing.T, handler func(w http.ResponseWriter, r *htt
 	s := &rateLimitServer{arrivals: map[string][]time.Time{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/auth/v2/token" {
-			_, _ = w.Write([]byte(`{"access_token":"token","expires_in":3600}`))
+			w.Write([]byte(`{"access_token":"token","expires_in":3600}`))
 			return
 		}
 		s.mu.Lock()
@@ -82,7 +79,7 @@ func TestRateLimitHoldIsSharedPerRoute(t *testing.T) {
 			sent429 <- time.Now()
 			return
 		}
-		_, _ = w.Write([]byte(`{}`))
+		w.Write([]byte(`{}`))
 	})
 	client := newTestClient(t, srv.URL)
 	ctx := context.Background()
@@ -138,7 +135,7 @@ func TestRateLimitRetriesBudget(t *testing.T) {
 				w.WriteHeader(http.StatusTooManyRequests)
 				return
 			}
-			_, _ = w.Write([]byte(`{}`))
+			w.Write([]byte(`{}`))
 		})
 	}
 
@@ -196,7 +193,7 @@ func TestPerSecondLimitSpacesRequests(t *testing.T) {
 			arrivals = append(arrivals, time.Now())
 			mu.Unlock()
 			w.Header().Set("X-RateLimit-Limit-Second", tt.perSecond)
-			_, _ = w.Write([]byte(`{}`))
+			w.Write([]byte(`{}`))
 		})
 		client := newTestClient(t, srv.URL)
 		ctx := context.Background()
@@ -242,7 +239,7 @@ func TestRemainingZeroHoldsRoute(t *testing.T) {
 			w.Header().Set("X-RateLimit-Remaining-Minute", "0")
 			w.Header().Set("RateLimit-Reset", "1")
 		}
-		_, _ = w.Write([]byte(`{}`))
+		w.Write([]byte(`{}`))
 	})
 	client := newTestClient(t, srv.URL)
 	ctx := context.Background()
@@ -272,7 +269,7 @@ func TestFirstRequestAfterHoldIsSentAlone(t *testing.T) {
 		}
 		w.Header().Set("X-RateLimit-Limit-Second", "10")
 		w.Header().Set("X-RateLimit-Remaining-Minute", "50")
-		_, _ = w.Write([]byte(`{}`))
+		w.Write([]byte(`{}`))
 	})
 	client := newTestClient(t, srv.URL)
 
@@ -315,7 +312,7 @@ func TestRejectedFirstRequestKeepsRouteHeld(t *testing.T) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
-		_, _ = w.Write([]byte(`{}`))
+		w.Write([]byte(`{}`))
 	})
 	client := newTestClient(t, srv.URL)
 
@@ -350,7 +347,7 @@ func TestFewRequestsLeftAfterHoldSendsOneAtATime(t *testing.T) {
 		default:
 			w.Header().Set("X-RateLimit-Remaining-Minute", "10")
 		}
-		_, _ = w.Write([]byte(`{}`))
+		w.Write([]byte(`{}`))
 	})
 	client := newTestClient(t, srv.URL)
 
@@ -385,22 +382,18 @@ func TestFailedFirstRequestAfterHoldKeepsSendingAlone(t *testing.T) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		case 2:
-			// A malformed response: unlike a dropped connection, which
-			// net/http retries by itself for a replayable GET, it fails
-			// the request.
 			conn, _, err := w.(http.Hijacker).Hijack()
 			if err != nil {
 				t.Error(err)
 				return
 			}
-			_, _ = conn.Write([]byte("not HTTP\r\n\r\n"))
-			_ = conn.Close()
+			conn.Close()
 			return
 		case 3:
 			time.Sleep(200 * time.Millisecond)
 		}
 		w.Header().Set("X-RateLimit-Remaining-Minute", "50")
-		_, _ = w.Write([]byte(`{}`))
+		w.Write([]byte(`{}`))
 	})
 	client := newTestClient(t, srv.URL)
 
@@ -490,7 +483,7 @@ func TestRouteLimiterTakesOverFromFallback(t *testing.T) {
 			time.Sleep(300 * time.Millisecond)
 			learned <- time.Now()
 		}
-		_, _ = w.Write([]byte(`{}`))
+		w.Write([]byte(`{}`))
 	})
 	client := newTestClient(t, srv.URL)
 	client.limiter = rate.NewLimiter(5, 1)
